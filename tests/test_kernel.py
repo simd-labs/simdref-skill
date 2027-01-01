@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parent.parent / "skill" / "scripts" / "kernel.py"
 SOURCE = "#include <cstdio>\n#ifndef WORK\n#define WORK %d\n#endif\nint main() { std::printf(\"%%d\\n\", WORK); }\n"
 PERF = """#!/bin/sh
@@ -12,6 +14,16 @@ PERF = """#!/bin/sh
 while [ "$1" != -- ] && [ $# -gt 1 ]; do [ "$1" = -e ] && echo "1;;$2;1;100.00" >&2; shift; done
 [ "$1" = -- ] && shift; exec "$@"
 """
+
+
+def counters():
+    """True when perf counts cycles here."""
+    try: r = subprocess.run(["perf", "stat", "-x;", "-e", "cycles:u", "true"], capture_output=True, text=True)
+    except FileNotFoundError: return False
+    return any(line[:1].isdigit() for line in r.stderr.splitlines())
+
+
+COUNTERS = counters()
 
 
 def project(folder):
@@ -23,16 +35,18 @@ def project(folder):
     (folder / "tmp").mkdir()
 
 
-def call(folder, *options):
+def call(folder, *options, before=()):
     env = {**os.environ, "PATH": f"{folder / 'bin'}:{os.environ['PATH']}"}
-    return subprocess.run([sys.executable, str(SCRIPT), *options], cwd=folder, env=env, capture_output=True, text=True)
+    return subprocess.run([*before, sys.executable, str(SCRIPT), *options], cwd=folder, env=env, capture_output=True, text=True)
 
 
-def last_call(folder, check):
+def last_call(folder, check, original=80):
     project(folder)
     lost = {"name": "x", "from": SOURCE % 80, "text": SOURCE % 40, "time": 40, "tested": 3, "tried": []}
     now = {"name": "now", "from": SOURCE % 50, "text": SOURCE % 50, "time": 50, "tested": 3, "tried": [], "others": [lost]}
     (folder / "tmp" / "tune.json").write_text(json.dumps(now))
+    (folder / "tmp" / "kept").mkdir()
+    (folder / "tmp" / "kept" / "0.cpp").write_text(SOURCE % original)
     options = {"src": "src/k.cpp", "build": "g++ -o drive src/k.cpp", "check": check, "run": "./drive", "times": [50], "search": 0, "events": [], "slots": False, "work": []}
     (folder / "tmp" / "kernel.json").write_text(json.dumps(options))
     return call(folder, "--last")
@@ -41,8 +55,14 @@ def last_call(folder, check):
 def test_last_call_takes_a_tuned_version_that_lost_before(tmp_path):
     r = last_call(tmp_path, "test -x drive")
     assert r.returncode == 0, r.stderr
-    assert "Finished: 40," in r.stdout and "passed with 8 new seeds" in r.stdout, r.stdout
+    assert "Finished: 40, 2 times faster" in r.stdout and "passed with 8 new seeds" in r.stdout, r.stdout
     assert (tmp_path / "src" / "k.cpp").read_text() == SOURCE % 40
+
+
+def test_last_call_goes_back_to_a_faster_original(tmp_path):
+    r = last_call(tmp_path, "test -x drive", original=30)
+    assert "Finished: 30, 1 times faster" in r.stdout, r.stdout + r.stderr
+    assert (tmp_path / "src" / "k.cpp").read_text() == SOURCE % 30
 
 
 def test_last_call_reports_a_wrong_result(tmp_path):
@@ -59,8 +79,64 @@ def test_first_call_keeps_the_original_source(tmp_path):
     assert (tmp_path / "tmp" / "kept" / "0.cpp").read_text() == SOURCE % 50
 
 
+def test_the_original_stays_after_a_first_call_that_did_not_end(tmp_path):
+    project(tmp_path)
+    (tmp_path / "tmp" / "kept").mkdir()
+    (tmp_path / "tmp" / "kept" / "0.cpp").write_text(SOURCE % 80)
+    call(tmp_path, "--src", "src/k.cpp", "--build", "g++ -o drive src/k.cpp", "--check", "true", "--run", "./drive")
+    assert (tmp_path / "tmp" / "kept" / "0.cpp").read_text() == SOURCE % 80
+
+
+def test_the_limit_of_the_check_counts_cpu_time(tmp_path):
+    """`ulimit -t` counts CPU time, so a check with many threads needs more than its wall time."""
+    r = last_call(tmp_path, "sleep 1.3")
+    assert json.loads((tmp_path / "tmp" / "kernel.json").read_text())["limit"] == 5, r.stdout + r.stderr
+
+
+def test_a_slower_version_does_not_win_when_other_programs_disturb_the_race(tmp_path):
+    """Two of three runs of the faster current source take two times as long, and one of three runs of version a."""
+    project(tmp_path)
+    (tmp_path / "tmp" / "a.cpp").write_text(SOURCE % 55)
+    (tmp_path / "noisy").write_text("#!/bin/sh\ncd $(dirname $0); t=$(./drive); echo >> n; case $t$(($(wc -l < n) % 3)) in 501|502|550) t=$((2 * t));; esac; echo $t\n")
+    (tmp_path / "noisy").chmod(0o755)
+    r = call(tmp_path, "--src", "src/k.cpp", "--build", "g++ -o drive src/k.cpp", "--check", "true", "--run", "./noisy", "a")
+    assert (tmp_path / "src" / "k.cpp").read_text() == SOURCE % 50, r.stdout + r.stderr
+
+
+def test_a_run_script_measures_the_program_of_each_version(tmp_path):
+    project(tmp_path)
+    (tmp_path / "tmp" / "a.cpp").write_text(SOURCE % 30)
+    (tmp_path / "score").write_text("#!/bin/sh\n./drive\n")
+    (tmp_path / "score").chmod(0o755)
+    r = call(tmp_path, "--src", "src/k.cpp", "--build", "g++ -o drive src/k.cpp", "--check", "true", "--run", "./score", "a")
+    assert (tmp_path / "src" / "k.cpp").read_text() == SOURCE % 30, r.stdout + r.stderr
+
+
+@pytest.mark.skipif(not COUNTERS, reason="needs perf and hardware counters")
+def test_the_profile_finds_the_program_that_a_run_script_starts(tmp_path):
+    tmp_path = tmp_path / "with space"
+    tmp_path.mkdir()
+    project(tmp_path)
+    (tmp_path / "bin" / "perf").unlink()
+    (tmp_path / "src" / "k.cpp").write_text("#include <cstdio>\nint main() {\n  volatile double x = 1;\n  for (int i = 0; i < 100000000; i++) x = x * 0.5 + 1;\n  std::printf(\"%g\\n\", x / 2);\n}\n")
+    (tmp_path / "score").write_text("#!/bin/sh\n./drive\n")
+    (tmp_path / "score").chmod(0o755)
+    r = call(tmp_path, "--src", "src/k.cpp", "--build", "g++ -O1 -g -o drive src/k.cpp", "--check", "true", "--run", "./score")
+    assert r.returncode == 0 and "in the loop at k.cpp:4" in r.stdout, r.stdout + r.stderr
+
+
 def test_without_hardware_counters_the_message_names_the_cause(tmp_path):
     project(tmp_path)
     (tmp_path / "bin" / "perf").write_text(PERF.replace('"1;;', '"<not supported>;;'))
     r = call(tmp_path, "--src", "src/k.cpp", "--build", "g++ -o drive src/k.cpp", "--check", "true", "--run", "./drive")
     assert r.returncode == 1 and "perf counts no cycles here" in r.stderr, r.stderr
+
+
+@pytest.mark.skipif(not Path("/sys/devices/cpu_atom/cpus").exists(), reason="needs a hybrid processor")
+def test_with_slow_cores_only_the_message_asks_for_a_pin(tmp_path):
+    project(tmp_path)
+    slow = Path("/sys/devices/cpu_atom/cpus").read_text().strip()
+    options = ["--src", "src/k.cpp", "--build", "g++ -o drive src/k.cpp", "--check", "true", "--run", "./drive"]
+    r = call(tmp_path, *options, before=["taskset", "-c", slow])
+    assert r.returncode == 1 and r.stderr.startswith("This process may use slow cores only"), r.stderr
+    assert "against first" in call(tmp_path, *options, "--pin", "env", before=["taskset", "-c", slow]).stdout
