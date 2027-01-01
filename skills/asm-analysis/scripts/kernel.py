@@ -14,10 +14,10 @@ After the call, a background search changes the parameters of the source for up 
 The next call stops the search and takes its result into the source file and into the new versions. --last waits for the result and checks the source with 8 seeds.
 
 The build must work in a copy of the current folder. Compile with -g. The first number that the run prints is its time, lower is better; without a number the user cycles count. The script corrects the time for changes of the clock frequency. tmp/kernel.json stores the options: give them in the first call only. tmp/kept has the original (0) and the best version after each call."""
-import argparse, bisect, collections, difflib, json, os, pathlib, random, re, shlex, shutil, signal, subprocess, sys, tempfile, time
+import argparse, bisect, collections, difflib, json, math, os, pathlib, random, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 
 PMU = "cpu_core" if os.path.isdir("/sys/devices/cpu_core") else "cpu"
-DATA = "smaller data, data in the order of use, blocks that fit the cache, or prefetch"
+DATA = "smaller data, data in the order of use, or blocks that fit the cache; a prefetch only for addresses without a pattern"
 CAUSES = {  # event: (cycles for one event, order of magnitude; name; what removes it)
     "branch-misses": (17, "wrong branch predictions", "no branch on data: masks, compress, always store and advance by the count, or sort into groups first"),
     "cycle_activity.stalls_l1d_miss": (1, "waits for data that is not in L1", DATA), "memory_activity.stalls_l1d_miss": (1, "waits for data that is not in L1", DATA),
@@ -153,19 +153,20 @@ def profile(cmd, t):
     price = {e: CAUSES[e][0] for e in events}
     if slots and slots[0] and t.get("branch-misses"): price["branch-misses"] = slots[2] / slots[0] * whole / t["branch-misses"]  # measured: the slots that wrong predictions waste
     seen = [e for e in events if t[e] * price[e] > 0.04 * whole]
-    record = {"cycles": f"{PMU}/cycles,freq=600/pp", "instructions": f"{PMU}/instructions,freq=150/upp", **{e: f"{PMU}/{e},freq={240 // len(seen)}/u" + "pp" * e.startswith(("branch", "mem_")) for e in seen}}
+    exact = open(f"/sys/devices/{PMU}/caps/max_precise").read().strip() == "3"  # at a lower level most samples are on the slow instructions, and the number of passes is wrong
+    record = {"cycles": f"{PMU}/cycles,freq=400/pp", "instructions": f"{PMU}/instructions,freq=350/upp" + "p" * exact, **{e: f"{PMU}/{e},freq={240 // len(seen)}/u" + "pp" * e.startswith(("branch", "mem_")) for e in seen}}
     hits = collections.defaultdict(collections.Counter); symbols = collections.Counter()
     with tempfile.TemporaryDirectory() as d:  # less than 1000 samples in a second for all events together: a high rate can hang a machine
         r = run(*pin, "perf", "record", "-q", "-o", d + "/p", *[a for e in record.values() for a in ("-e", e)], "--", "sh", "-c", "; ".join([shlex.join(cmd)] * max(1, round(1.5 / t["wall"]))))
-        samples = re.findall(r"^\s*(\S+?):\s+([0-9a-f]+) (.*?) ?\((\[[^]]*\]|/.*?)(?:\+0x([0-9a-f]+))?\)$", run("perf", "script", "-i", d + "/p", "-F", "event,ip,sym,dso,dsoff").stdout, re.M)
-    files = collections.Counter(dso for e, _, _, dso, _ in samples if "cycles" in e and dso[0] == "/")
+        samples = re.findall(r"^\s*(\d+)\s+(\S+?):\s+([0-9a-f]+) (.*?) ?\((\[[^]]*\]|/.*?)(?:\+0x([0-9a-f]+))?\)$", run("perf", "script", "-i", d + "/p", "-F", "period,event,ip,sym,dso,dsoff").stdout, re.M)
+    files = collections.Counter(dso for _, e, _, _, dso, _ in samples if "cycles" in e and dso[0] == "/")
     if not files: sys.exit("no samples: " + r.stderr[-300:])
     exe = max(files, key=lambda f: (f.startswith(os.getcwd() + "/"), files[f]))  # the command can be a script that starts the program
     load = [[int(x, 16) for x in l.split()[1:5]] for l in run("readelf", "-lW", exe).stdout.splitlines() if l.split()[:1] == ["LOAD"]]
     address = lambda off: next((off - s[0] + s[1] for s in load if s[0] <= off < s[0] + s[3]), 0)
-    for e, ip, sym, dso, off in samples:
-        e = next(k for k in record if k in e); hits[e][address(int(off, 16)) if dso == exe and off else sym] += 1
-        if e == "cycles": symbols[re.sub(r"<.*>|[(].*", "", sym.replace("(anonymous namespace)::", ""))[:60] if dso == exe else "the kernel" if ip[:4] == "ffff" else f"{sym} in {os.path.basename(dso)}"] += 1
+    for size, e, ip, sym, dso, off in samples:  # the kernel changes the period in the run: a sample stands for that many events
+        e = next(k for k in record if k in e); hits[e][address(int(off, 16)) if dso == exe and off else sym] += int(size)
+        if e == "cycles": symbols[re.sub(r"<.*>|[(].*", "", sym.replace("(anonymous namespace)::", ""))[:60] if dso == exe else "the kernel" if ip[:4] == "ffff" else f"{sym} in {os.path.basename(dso)}"] += int(size)
     n = sum(symbols.values())
 
     listing = run("objdump", "-d", "-C", "--no-show-raw-insn", exe).stdout; text = {int(a, 16): s.split("#")[0].expandtabs(1).rstrip() for a, s in re.findall(r"^\s*([0-9a-f]+):\t(.*)", listing, re.M)}; at = sorted(text)
@@ -176,21 +177,29 @@ def profile(cmd, t):
     for a, b in zip(entry, entry[1:] + [at[-1] + 1]):  # a function without a loop is a loop when the caller repeats it: `ret` goes back to the start
         end = next((x for x in at[bisect.bisect_left(at, a):bisect.bisect_left(at, b)] if text[x].startswith("ret")), None)
         if end and not any(a <= x < b for x in loops): called.add((a, end)); text[end] = f"jmp {a:x}"
-    loops |= dict(called)
-    inner = lambda x: min(((b - a, a, b) for a, b in loops.items() if a <= x <= b), default=(0, 0, 0))[1:] if isinstance(x, int) else None
+    hot = sorted(x for x in hits["cycles"] if isinstance(x, int)); ran = sorted((x, k) for x, k in hits["instructions"].items() if isinstance(x, int))
+    part = lambda a, b: sum(k for _, k in ran[bisect.bisect_left(ran, (a, 0)):bisect.bisect_left(ran, (b, 0))]) / max(1, bisect.bisect_left(at, b) - bisect.bisect_left(at, a))  # how often the code from a to b runs
+    spans = {(a, b) for a, b in loops.items() if bisect.bisect_left(hot, a) < bisect.bisect_right(hot, b)}
+    while two := next(((i, k) for i in sorted(spans) for k in sorted(spans) if i[0] < k[0] <= i[1] < k[1]), None):  # two loops that overlap: the part that runs more often is the loop inside
+        (a, b), (c, d) = two; first, second = part(a, c), part(b + 1, d + 1)
+        spans -= {k for k, more in ((two[0], first > 2 * second), (two[1], second > 2 * first)) if not more}; spans.add((a, d))
+    spans |= called
+    inner = lambda x: min(((b - a, a, b) for a, b in spans if a <= x <= b), default=(0, 0, 0))[1:] if isinstance(x, int) else None
     owner = collections.defaultdict(list)
     for x in hits["cycles"]: owner[inner(x)].append(x)
     weight = lambda xs, *e: sum(hits[k][x] for k in e for x in xs)
     top = [(l, xs) for l, xs in sorted(owner.items(), key=lambda i: -weight(i[1], "cycles")) if l and weight(xs, "cycles") > 0.05 * n][:5]
-    body = {l: [x for x in at[bisect.bisect_left(at, l[0]):bisect.bisect_right(at, l[1])] if inner(x) == l] for l, _ in top if l[1]}; path = {}  # without the loops inside
+    around = {l: min((s for s in spans if s != l and s[0] <= l[0] and l[1] <= s[1]), key=lambda s: s[1] - s[0], default=None) for l, _ in top if l[1]}
+    path = {}; body = {l: [x for x in at[bisect.bisect_left(at, l[0]):bisect.bisect_right(at, l[1])] if inner(x) == l or x == l[1]] for l in [*around, *filter(None, around.values())]}  # without the loops inside, but always with the jump back
     for l, code in body.items():
         blocks = [[]]
         for x in code:
             if x in targets and blocks[-1]: blocks.append([])
             blocks[-1].append(x)
             if x in jumps: blocks.append([])
-        mean = lambda k: weight(k, "cycles", "instructions") / len(k)
-        path[l] = {x for k in blocks if k and mean(k) > 0.3 * mean(code) for x in k}  # the blocks that run in most passes
+        mean = lambda k: sum(weight(k, e) / sum(hits[e].values()) for e in ("cycles", "instructions")) / len(k)
+        path[l] = {x for k in blocks if k and mean(k) >= 0.3 * mean(code) for x in k}  # the blocks that run in most passes
+    often = lambda l: sum(hits["instructions"][x] for x in path[l]) / len(path[l])
     ask = sorted({x for c in hits.values() for x in c if isinstance(x, int)} | {x for code in body.values() for x in code}); place = {}
     for part in run("addr2line", "-a", "-i", "-e", exe, input="\n".join(map(hex, ask))).stdout.split("0x")[1:]:  # the line in the user's code, not in a header of the compiler
         a, *lines = part.splitlines(); place[int(a, 16)] = next((re.sub(r" \(disc.*", "", l).rsplit("/", 1)[-1] for l in lines if "/include/" not in l and "?" not in l), "?")
@@ -209,41 +218,58 @@ def profile(cmd, t):
     for e in sorted(seen, key=lambda e: -t[e] * price[e]): print(f"  about {percent(min(1, t[e] * price[e] / whole))} of the time: {CAUSES[e][1]}: {by_line(hits[e], lambda x: hits[e][x])}")
     if t["kernel"] > 0.03 * whole: print(f"  {percent(t['kernel'] / whole)} of the time: the kernel, {t['faults']:.0f} page faults")
     print("Functions: " + ", ".join(f"{percent(c / n)} {s}" for s, c in symbols.most_common(8) if c > 0.02 * n))
+    def steps(links):
+        """The source lines of a chain or path, with the cycles and the slowest instructions of each."""
+        lines = {}
+        for i in links:
+            if i["cycles"]: lines.setdefault(place.get(int(i["address"], 16) % 2**32, "?"), collections.Counter())[i["text"].split()[0]] += i["cycles"]
+        most = sorted(lines, key=lambda k: -sum(lines[k].values()))[:5]
+        return ", ".join(f"{k} {sum(c.values()):.3g} ({', '.join(op for op, _ in c.most_common(2))})" for k, c in lines.items() if k in most)
     limits = {}; full = []; named = {}; gains = [(min(1, t[e] * price[e] / whole), f"{CAUSES[e][1]} at {by_line(hits[e], lambda x: hits[e][x], 3)}: {CAUSES[e][2]}") for e in seen if CAUSES[e][2]]
     gains += [(c / n, f"{s}: no set-up work in each call, keep the memory between calls") for s, c in symbols.items() if re.match("the kernel|.*(memset|malloc|free|page)", s)]
-    if conf["arch"] and body:
+    if conf["arch"] and around:
         with tempfile.NamedTemporaryFile("w") as f:
-            f.write("".join(f"{x:x} {int(x in path[l])}\n" for l, code in body.items() for x in code)); f.flush()
-            r = run("simdref", "llm", "asm", "-", "--arch", conf["arch"], "--runs", f.name, "-F", "json", input="".join(f"  {x:x}:\t{re.sub(' <.*', '', text[x])}\n" for code in body.values() for x in code))
-        if r.returncode or any("path_least_cycles" not in l for l in json.loads(r.stdout)["loops"]): print("no loop limits, which need simdref 0.0.26 or later: " + r.stderr.strip()[-160:])
-        else: report = json.loads(r.stdout); limits = {int(l["first"], 16): l for l in report["loops"]}; ports = {int(i["address"], 16): "+".join(i.get("ports") or []).replace("1*", "") for i in report["instructions"]}
+            far = lambda i, x: f"{x + (i << 32):x}"  # each loop is one straight pass in its own address range: loops can share code
+            f.write("".join(f"{far(i, x)} {int(x in path[l])}\n" for i, l in enumerate(around) for x in body[l])); f.flush()
+            r = run("simdref", "llm", "asm", "-", "--arch", conf["arch"], "--runs", f.name, "-F", "json", input="".join(f"  {far(i, x)}:\t{text[x].split()[0] + ' ' + far(i, to) if x in jumps or x == l[1] else re.sub(' <.*', '', text[x])}\n" for i, l in enumerate(around) for x, to in zip(body[l], body[l][1:] + body[l][:1])))
+        if r.returncode or any("path" not in l for l in json.loads(r.stdout)["loops"]): print("no loop limits, which need simdref 0.0.28 or later: " + r.stderr.strip()[-160:])
+        else: report = json.loads(r.stdout); limits = {list(around)[int(l["first"], 16) >> 32]: l for l in report["loops"]}; ports = {int(i["address"], 16) % 2**32: "+".join(i.get("ports") or []).replace("1*", "") for i in report["instructions"]}
     for l, xs in top:
         c = weight(xs, "cycles")
-        if l not in body: print(f"\n{percent(c / n)} outside of loops: {by_line(xs, lambda x: hits['cycles'][x], 8)}"); continue
+        if l not in around: print(f"\n{percent(c / n)} outside of loops: {by_line(xs, lambda x: hits['cycles'][x], 8)}"); continue
         code = body[l]; share = lambda e: weight(code, e) / (sum(hits[e].values()) or 1); passes = share("instructions") * t["instructions"] / len(path[l]); one = c / n * whole / passes if passes else 0
-        width = collections.Counter(next((w for w in ("zmm", "ymm", "xmm") if "%" + w in text[x]), "other") for x in code); spills = sum("(%rsp)" in text[x] or "(%rbp)" in text[x] for x in path[l]); limit = limits.get(l[0])
+        width = collections.Counter(next((w for w in ("zmm", "ymm", "xmm") if "%" + w in text[x]), "other") for x in code); spills = sum("(%rsp)" in text[x] or "(%rbp)" in text[x] for x in path[l]); limit = limits.get(l)
         print(f"\n{percent(c / n)} in the {'function without a loop' if l in called else 'loop'} at {next((place[x] for x in code if place[x] != '?'), '?')}, {len(path[l])} instructions ({', '.join(f'{v} {k}' for k, v in width.items())}{f', {spills} use the stack' if spills > 2 else ''})" + (f": one pass takes {one:.3g} cycles" if one else ""))
         near = False; waits = [(share(e) * t[e] * price[e] / (c / n * whole), e) for e in seen]
         if limit and one:
             least, chain = limit["throughput_least_cycles"], limit["chain_least_cycles"]; near = least > 0.75 * one
-            print(f"     The least possible: {least:.3g} cycles for {limit['throughput_part']}, {chain:.3g} for the longest dependency chain." + (" So only fewer instructions make it faster." if near else " So break the chain: " + ", ".join(text[int(a, 16)].split()[0] for a in [i["address"] if isinstance(i, dict) else i for i in limit["chain"]][:5]) if chain > 0.75 * one else " So the loop waits."))
+            print(f"     The least possible: {least:.3g} cycles for {limit['throughput_part']}, {chain:.3g} for the longest dependency chain." + (" So only fewer instructions make it faster." if near else f" So break the chain: {steps(limit['chain'])}." if chain > 0.75 * one else " So the loop waits."))
             if near:
                 part = limit["throughput_part"]; busy = lambda p: not part[-1].isdigit() or any(q.rstrip("0123456789") == part.rstrip("0123456789") and set(q) <= set(part) for q in re.sub(r"\d\*", "", p).split("+"))
                 kinds = [f"{k} {op}" + f" ({p})" * bool(p) for (op, p), k in collections.Counter((text[x].split()[0], ports.get(x, "")) for x in path[l] if busy(ports.get(x, ""))).most_common(9)]
                 named[l] = c / n; full.append((c / n, f"{by_line(path[l], lambda x: 1, 2)} ({', '.join(kinds[:3])})"))
             elif chain > 0.75 * one: named[l] = c / n * (1 - least / one); gains.append((named[l], f"dependency chain of the loop at {by_line(path[l], lambda x: 1, 2)}: more accumulators, or independent elements at the same time"))
-            elif (idle := 1 - least / one - sum(w for w, e in waits if CAUSES[e][2])) > 0.1 and (busy := limit["path_least_cycles"] / least * len(path[l])) > 100:
-                print(f"     One pass that runs alone takes at least {limit['path_least_cycles']:.3g} cycles. So about {busy:.0f} instructions must be in work at the same time, and the core holds about 100 that wait.")
-                named[l] = c / n * idle; gains.append((idle * c / n, f"steps of one element that wait for each other in the loop at {by_line(path[l], lambda x: 1, 2)}: do each step for 4 to 8 vectors side by side (step 1 for all, then step 2 for all, with the count as a parameter: the compiler keeps the order of the source), or a shorter path: two half polynomials in place of one long one, no division or root before the other steps"))
+            else:
+                alone = limit["path_least_cycles"]; slow = min(one, alone, alone * len(path[l]) / 100)  # the core holds about 100 instructions that wait
+                idle = min(slow - least, one - least - one * sum(w for w, e in waits if CAUSES[e][2])) / one; k = min(8, math.ceil(alone / least))
+                print(f"     One pass that runs alone takes at least {alone:.3g} cycles: {steps(limit['path'])}.")
+                if idle > 0.1:
+                    print(f"     So {k} passes must be in work at the same time, which are {k * len(path[l])} instructions, and the core holds about 100 that wait.")
+                    named[l] = c / n * idle; gains.append((named[l], f"steps of one element that wait for each other in the loop at {by_line(path[l], lambda x: 1, 2)}: do step 1 for K vectors, then step 2 for all K, and so on, with K = {k} as a parameter (the compiler keeps this order), or make the path in the list above shorter"))
+                inside = [s for s in spans if s != l and l[0] <= s[0] and s[1] <= l[1]]; times = often(l) / often(around[l]) if around[l] and often(around[l]) else 99
+                if (rest := (one - max(least, slow)) / one - sum(w for w, e in waits if CAUSES[e][2])) > 0.2 and (inside or times < 12):
+                    print("     " + ("It starts when a loop inside it ends, and waits for the last results of that loop." if inside else f"It makes about {times:.0f} passes each time. Its start waits for the code before it at {by_line(path[around[l]], lambda x: 1, 2)}, and the next start waits for its last results."))
+                    named[l] = named.get(l, 0) + c / n * rest; gains.append((c / n * rest, f"the start and the end of a short loop at {by_line(path[l], lambda x: 1, 2)}: do several elements of the loop around it at the same time, or move the sum, the division and the test at its end out of the way: fewer passes of the loop around it, or one test for many"))
         if not near and (waits := [f"about {percent(min(1, w))} {CAUSES[e][1]}" for w, e in sorted(waits, reverse=True) if w > 0.05]): print("     " + ", ".join(waits))
         if near: print("     Instructions by line: " + by_line(path[l], lambda x: 1, 10) + f"\n     They fill {part}: " + ", ".join(kinds)); continue
         for x in sorted(sorted(xs, key=lambda x: -hits["cycles"][x])[:5]): print(f"     {percent(hits['cycles'][x] / c):>4}  {re.sub(' <.*', '', text.get(x, '?'))[:62]:62} {place.get(x, '?')}")
     if slots and slots[0]:  # the slots that wait, without the part that a cause above explains
         rest = slots[4] / slots[0] * t["cycles"] / whole - sum(t[e] * price[e] / whole for e in seen if CAUSES[e][2] and e != "branch-misses") - sum(named.values())
-        at_loop = next((f" in the loop at {by_line(path[l], lambda x: 1, 2)}" for l, _ in top if l in body and l not in named), "")
-        if rest > 0.15 and (at_loop or not named): gains.append((rest, f"instructions that wait for the result of an earlier one, most{at_loop}, without a cache miss and with free ports: the next address, position or value must not need the last one: find all positions first in one vector pass, work on several elements at the same time, or keep the value in a register"))
+        other = [l for l in around if l not in named]; rest = min(rest, sum(weight(body[l], "cycles") for l in other) / n if around else 1)
+        at_loop = f" in the loop at {by_line(path[other[0]], lambda x: 1, 2)}" if other else ""
+        if rest > 0.1: gains.append((rest, f"instructions that wait for the result of an earlier one, most{at_loop}, without a cache miss and with free ports: the next address, position or value must not need the last one: find all positions first in one vector pass, work on several elements at the same time, or keep the value in a register"))
     if full: gains.append((sum(g for g, _ in full) / 3, f"{percent(sum(g for g, _ in full))} of the time is in loops that run as fast as the core can, at {'; '.join(w for _, w in full[:3])}: less work for each element: count which part of the computed values the result uses and filter earlier, or a shorter formula, a cheaper replacement for the most frequent instruction, shared work, smaller types"))
-    conf["next"] = [f"  {k}. up to {percent(g)}: {what}" for k, (g, what) in enumerate(sorted(gains, reverse=True)[:4], 1) if g > 0.02]; print("\nNext versions, the largest possible gain first:", *conf["next"], sep="\n")
+    conf["next"] = [f"  {k}. up to {percent(g)}: {what}" for k, (g, what) in enumerate(sorted(gains, reverse=True)[:4], 1) if g > 0.05 or k == 1]; print("\nNext versions, the largest possible gain first:", *conf["next"], sep="\n")
 
 
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("versions", nargs="*", metavar="VERSION")

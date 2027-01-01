@@ -68,17 +68,28 @@ A version must accept each input that the original accepts. When it needs a new 
 
 When most elements take one short path and a few take a long one (a new key, a collision, a match), do not mix them in one loop. A first loop handles a block of 64 to 512 elements without branches, for the short path only, and writes the indices of the other elements to a list (`compress`). A second loop handles the list.
 
+When the steps of one element are long (a polynomial, a table, a gather), one vector at a time makes the core wait, because each step needs the one before. Do each step for `K` vectors before the next step:
+
+      #pragma GCC unroll 8
+      for (int k = 0; k < K; ++k) x[k] = _mm512_loadu_ps(in + i + 16 * k);
+      #pragma GCC unroll 8
+      for (int k = 0; k < K; ++k) y[k] = _mm512_fmadd_ps(x[k], c5, c4);    // and so on, one loop for each step
+
+`K` is a parameter, 4 at first. Write it in the first version: later it is a rewrite.
+
 ## 2. Each next call: remove the largest cause on the page
 
-The page ends with a list: "Next versions, the largest possible gain first". Write one to three versions, each with one idea for the first entries. Start from the source file: it has the best version with the tuned values. Write an idea as code at once: a round costs 10 seconds, less than a long consideration.
+The page ends with a list: "Next versions, the largest possible gain first". Write one to three versions, each with one idea. One of them is always for entry 1: in tests, these versions gave 10 % or more two times as often as the others. Start from the source file: it has the best version with the tuned values. Write an idea as code at once: a round costs 10 seconds, less than a long consideration.
 
-- "The loop waits" means that the instructions are not the limit. Remove what the loop waits for.
+- "The loop waits" means that the instructions are not the limit. Remove what the loop waits for. The line "One pass that runs alone" names the source lines of the longest path, with the cycles of each. Two repairs are possible: `K` vectors side by side as in section 1, with the `K` of the page, or a shorter path. For a shorter path, take the line with the most cycles first: two half polynomials for one long one, a table in a register for a gather, no division or root before the other steps.
+- "A short loop" is a loop of few passes: the time is in its start and its end, and no change of its body helps. Turn the two loops around: several rows or elements of the loop around it at the same time, one in each vector or lane. Or let a cheap test remove most of the short loops.
 - "Only fewer instructions make it faster" means that the loop runs as fast as the core can. Reordering, alignment, prefetch and more unrolling give nothing there. Change the work:
   - Count which part of the computed values enters the result. If it is below one half, the largest gain is a better filter: finer cells, sorted input, an early test for a full vector, `compress` of the survivors before the costly part.
   - One instruction for many candidates: keep keys, tags, limits or boxes together in one cache line, as the smallest integers that can only err on the safe side. Test 8 to 64 of them with one compare. Then check the survivors exactly.
   - A shorter formula: a table in registers with a lower degree, range reduction that needs fewer operations, an estimate with one correction step, no work that the accuracy limit does not need.
   - `float` or smaller integers where the contract permits: two times the elements in each vector.
   - Each value one time: symmetric pairs, sums that move from one element to the next, results for groups.
+- Write no version for a pragma, a compiler flag, a prefetch or an alignment, when the page shows less than 10 % for it. These almost never gave 10 %.
 
 `simdref NAME --arch ICX` prints the cost of an instruction. `simdref llm op NAME` prints what it does, exactly (`simdref` 0.0.27 or later; an older one prints a search without results). Read it before you use or explain an instruction, unless you can write each element of its result from memory. Most errors are in the bits of an immediate, the order of the sources, saturation and signs, and pairs of elements. Some new instructions have no such text: run them one time on known values.
 

@@ -152,6 +152,45 @@ def test_show_names_the_wait_for_an_earlier_result_or_for_data_and_changes_no_fi
         assert (int(re.search(r"(\d+)% waits for data alone|$", r.stdout)[1] or -1) > 30) == data and "waits for data alone" in r.stdout, r.stdout
 
 
+LONG_PATH = """double v[1024], x = 0.999;
+int main() {
+  double s = 0;
+  for (long i = 0; i < 20000000; i++) {
+    double y = v[i & 1023];
+#pragma GCC unroll 40
+    for (int k = 0; k < 40; k++) y = y * x + 0.5;
+    s += y;
+  }
+  __builtin_printf("%g\\n", s);
+}
+"""
+SHORT_LOOP = """double v[64], t = 1; int n = 4;
+int main() {
+  for (long i = 0; i < 30000000; i++) {
+    double s = 1;
+    for (int k = 0; k < n; k++) s += v[k] * t;
+    t = 1 / (s + t);
+  }
+  __builtin_printf("%g\\n", t);
+}
+"""
+
+
+@pytest.mark.skipif(not COUNTERS or not Path("/sys/devices/cpu_core").exists(), reason="needs perf and a hybrid Intel processor")
+@pytest.mark.parametrize("source, passes, expected", [
+    (LONG_PATH, 20000000, r"One pass that runs alone takes at least \d+ cycles: .*k\.c:7 \d+ \((mul|add)sd.*\n     So [2-8] passes must be in work[^$]*1\. up to \d+%: steps of one element .*K = [2-8] "),
+    (SHORT_LOOP, 120000000, r"(makes about \d passes each time|It starts when a loop inside it ends)[^$]*\d\. up to \d+%: the start and the end of a short loop"),
+])
+def test_the_page_names_the_reason_of_a_wait_and_the_cycles_of_one_pass(tmp_path, source, passes, expected):
+    (tmp_path / "k.c").write_text(source)
+    subprocess.run(["gcc", "-O2", "-fno-tree-vectorize", "-g", "-o", "prog", "k.c"], cwd=tmp_path, check=True)
+    r = subprocess.run([sys.executable, str(SCRIPT), "--show", "./prog", "--arch", "MTL-P"], cwd=tmp_path, capture_output=True, text=True)
+    if "which need simdref" in r.stdout: pytest.skip("needs a newer simdref")
+    assert r.returncode == 0 and re.search(expected, r.stdout), r.stdout + r.stderr
+    share, one = re.search(r"(\d+)% in the loop at k\.c:[57],.*one pass takes ([\d.]+) cycles", r.stdout).groups()
+    assert float(one) == pytest.approx(int(share) / 100 * float(re.match(r"\S+", r.stdout)[0]) / passes, rel=0.15), r.stdout
+
+
 def test_without_hardware_counters_the_message_names_the_cause(tmp_path):
     project(tmp_path)
     (tmp_path / "bin" / "perf").write_text(PERF.replace('"1;;', '"<not supported>;;'))
