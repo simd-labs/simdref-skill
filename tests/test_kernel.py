@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -72,10 +73,14 @@ def test_last_call_reports_a_wrong_result(tmp_path):
     assert "THE CHECK FAILED" in r.stdout and "Finished" not in r.stdout, r.stdout + r.stderr
 
 
-def test_an_early_last_call_is_refused_one_time(tmp_path):
+def test_an_early_last_call_works_after_three_more_calls(tmp_path):
     r = last_call(tmp_path, "test -x drive", minutes=100)
-    assert r.returncode == 1 and "Not yet" in r.stderr, r.stdout + r.stderr
-    r = call(tmp_path, "--last")
+    assert r.returncode == 1 and "Not yet" in r.stderr and "after 3 more calls" in r.stderr, r.stdout + r.stderr
+    state = json.loads((tmp_path / "tmp" / "kernel.json").read_text())
+    for calls, done in ((2, False), (3, True)):
+        (tmp_path / "tmp" / "kernel.json").write_text(json.dumps({**state, "times": [50] * (1 + calls)}))
+        r = call(tmp_path, "--last")
+        assert (r.returncode == 0) == done, r.stdout + r.stderr
     assert r.returncode == 0 and "passed with 8 new seeds" in r.stdout, r.stdout + r.stderr
 
 
@@ -152,6 +157,43 @@ def test_show_names_the_wait_for_an_earlier_result_or_for_data_and_changes_no_fi
         assert (int(re.search(r"(\d+)% waits for data alone|$", r.stdout)[1] or -1) > 30) == data and "waits for data alone" in r.stdout, r.stdout
 
 
+KERNEL = """#include <string.h>
+double v[1 << 20];
+double kernel(const double *x, long n) {
+  CLEAR;
+  double s = 0;
+  for (long i = 0; i < n; i++) s = s * 0.5 + x[i];
+  return s + v[9];
+}
+"""
+DRIVER = """#include <stdio.h>
+#include <string.h>
+double kernel(const double *, long);
+double a[1 << 20], b[1 << 20];
+int main() {
+  double s = 0;
+  for (int i = 0; i < 300; i++) { memcpy(a, b, sizeof a); memcpy(a, b, sizeof a); s += kernel(a, 1 << 18); }
+  printf("%g\\n", 1 + s);
+}
+"""
+
+
+@pytest.mark.skipif(not COUNTERS, reason="needs perf and hardware counters")
+@pytest.mark.parametrize("clear, op, copies, clears", [("", "call", False, False), ("memset(v, n, sizeof v)", "callq", False, True), ("memcpy(v, x, sizeof v)", "callq", True, False)])
+def test_the_page_counts_library_calls_of_the_source_and_not_those_of_the_test_program(tmp_path, clear, op, copies, clears):
+    project(tmp_path)
+    (tmp_path / "bin" / "perf").unlink()
+    (tmp_path / "bin" / "objdump").write_text(f"#!/bin/sh\n{shutil.which('objdump')} \"$@\" | sed 's/\\tcallq\\? /\\t{op} /'\n")  # older versions print callq
+    (tmp_path / "bin" / "objdump").chmod(0o755)
+    (tmp_path / "src" / "k.c").write_text(KERNEL.replace("CLEAR", clear))
+    (tmp_path / "main.c").write_text(DRIVER)
+    r = call(tmp_path, "--src", "src/k.c", "--build", "gcc -O2 -g -o drive src/k.c main.c", "--check", "true", "--run", "./drive")
+    functions = re.search("^Functions: .*", r.stdout, re.M)[0]
+    assert r.returncode == 0 and "kernel" in functions, r.stdout + r.stderr
+    assert ("memmove" in functions, "memset" in functions) == (copies, clears), r.stdout
+    assert ("of the run is in the test program" in r.stdout) != copies, r.stdout
+
+
 LONG_PATH = """double v[1024], x = 0.999;
 int main() {
   double s = 0;
@@ -174,12 +216,21 @@ int main() {
   __builtin_printf("%g\\n", t);
 }
 """
+X87 = """long double v[1024], x = 0.999;
+int main() {
+  long double s = 0;
+  for (long i = 0; i < 300000000; i++)
+    s += v[i & 1023] * x;
+  __builtin_printf("%Lg\\n", s);
+}
+"""
 
 
 @pytest.mark.skipif(not COUNTERS or not Path("/sys/devices/cpu_core").exists(), reason="needs perf and a hybrid Intel processor")
 @pytest.mark.parametrize("source, passes, expected", [
     (LONG_PATH, 20000000, r"One pass that runs alone takes at least \d+ cycles: .*k\.c:7 \d+ \((mul|add)sd.*\n     So [2-8] passes must be in work[^$]*1\. up to \d+%: steps of one element .*K = [2-8] "),
     (SHORT_LOOP, 120000000, r"(makes about \d passes each time|It starts when a loop inside it ends)[^$]*\d\. up to \d+%: the start and the end of a short loop"),
+    (X87, 300000000, r"for the longest dependency chain\.\n     Both can be too low, because there is no data for .*fldt"),
 ])
 def test_the_page_names_the_reason_of_a_wait_and_the_cycles_of_one_pass(tmp_path, source, passes, expected):
     (tmp_path / "k.c").write_text(source)

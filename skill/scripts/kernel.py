@@ -146,6 +146,23 @@ def stop_search(wait):
     return json.loads(TUNE.read_text())
 
 
+def kind(name):
+    """memcpy and memmove are one function in glibc, and a call does not show the names inside of the other libraries."""
+    return "copy" if re.search("mem(move|cpy)", name) else "set" if "memset" in name else "other"
+
+
+def reach(exe, functions, text):
+    """The functions of the program that the code of the source file can reach, and the kinds of library functions that it calls. Empty when the listing does not show it."""
+    entry = list(functions); calls = collections.defaultdict(set); name = os.path.basename(conf["src"])
+    for x, code in text.items():
+        if m := re.match(r"(?:call|jmp)q? +([0-9a-f]+) <|callq? +[*]", code): calls[entry[bisect.bisect_right(entry, x) - 1]].add(int(m[1] or "0", 16))
+    todo = [a for a, line in zip(entry, run("addr2line", "-e", exe, input="\n".join(map(hex, entry))).stdout.splitlines()) if os.path.basename(line.rsplit(":", 1)[0]) == name]; mine = set()
+    while todo:
+        if (x := todo.pop()) not in mine and x in functions: mine.add(x); todo += calls[x]
+    if any(0 in calls[x] or "*ABS*" in functions[x] for x in mine): return set()
+    return mine and mine | {kind(functions[x]) for x in mine if "@plt" in functions[x]}
+
+
 def profile(cmd, t):
     """Where the cycles of the command go: causes, functions, innermost loops."""
     events = conf["events"]; whole = t["cycles"] + t["kernel"]
@@ -164,16 +181,25 @@ def profile(cmd, t):
     exe = max(files, key=lambda f: (f.startswith(os.getcwd() + "/"), files[f]))  # the command can be a script that starts the program
     load = [[int(x, 16) for x in l.split()[1:5]] for l in run("readelf", "-lW", exe).stdout.splitlines() if l.split()[:1] == ["LOAD"]]
     address = lambda off: next((off - s[0] + s[1] for s in load if s[0] <= off < s[0] + s[3]), 0)
+    listing = run("objdump", "-d", "-C", "--no-show-raw-insn", exe).stdout; text = {int(a, 16): s.split("#")[0].expandtabs(1).rstrip() for a, s in re.findall(r"^\s*([0-9a-f]+):\t(.*)", listing, re.M)}; at = sorted(text)
+    functions = {int(a, 16): name for a, name in re.findall(r"^([0-9a-f]+) <(.*)>:$", listing, re.M)}; entry = list(functions); called = set()
+    if conf.get("src") and (mine := reach(exe, functions, text)):  # the test program is not in the measured time
+        inside = lambda ip, sym, dso, off: ip[:4] == "ffff" or (entry[bisect.bisect_right(entry, address(int(off, 16))) - 1] in mine if dso == exe and off else kind(sym) in mine)
+        total, kept, test = collections.Counter(), collections.Counter(), collections.Counter(); every, samples = samples, []
+        for sample in every:
+            size, e = int(sample[0]), next(k for k in record if k in sample[1]); user = sample[2][:4] != "ffff"; total[e] += size * user
+            if inside(*sample[2:]): samples.append(sample); kept[e] += size * user
+            else: test[sample[3]] += size * (e == "cycles")
+        t = {**t, **{e: t[e] * kept[e] / total[e] for e in total if total[e]}}; whole = t["cycles"] + t["kernel"]
+        if (out := 1 - kept["cycles"] / total["cycles"]) > 0.03: print(f"{percent(out)} of the run is in the test program ({', '.join(re.sub('[(].*', '', f) for f, _ in test.most_common(2))}). It does not count in the lines below.")
     for size, e, ip, sym, dso, off in samples:  # the kernel changes the period in the run: a sample stands for that many events
         e = next(k for k in record if k in e); hits[e][address(int(off, 16)) if dso == exe and off else sym] += int(size)
         if e == "cycles": symbols[re.sub(r"<.*>|[(].*", "", sym.replace("(anonymous namespace)::", ""))[:60] if dso == exe else "the kernel" if ip[:4] == "ffff" else f"{sym} in {os.path.basename(dso)}"] += int(size)
     n = sum(symbols.values())
 
-    listing = run("objdump", "-d", "-C", "--no-show-raw-insn", exe).stdout; text = {int(a, 16): s.split("#")[0].expandtabs(1).rstrip() for a, s in re.findall(r"^\s*([0-9a-f]+):\t(.*)", listing, re.M)}; at = sorted(text)
     jumps = {a: int(m[1], 16) for a, s in text.items() for m in [re.match(r"j\w+ +([0-9a-f]+)\b", s)] if m}; targets = set(jumps.values()); loops = {}
     for a, to in jumps.items():
         if 0 <= a - to < 8000: loops[to] = max(a, loops.get(to, 0))
-    entry = [int(a, 16) for a in re.findall(r"^([0-9a-f]+) <.*>:$", listing, re.M)]; called = set()
     for a, b in zip(entry, entry[1:] + [at[-1] + 1]):  # a function without a loop is a loop when the caller repeats it: `ret` goes back to the start
         end = next((x for x in at[bisect.bisect_left(at, a):bisect.bisect_left(at, b)] if text[x].startswith("ret")), None)
         if end and not any(a <= x < b for x in loops): called.add((a, end)); text[end] = f"jmp {a:x}"
@@ -242,8 +268,9 @@ def profile(cmd, t):
         print(f"\n{percent(c / n)} in the {'function without a loop' if l in called else 'loop'} at {next((place[x] for x in code if place[x] != '?'), '?')}, {len(path[l])} instructions ({', '.join(f'{v} {k}' for k, v in width.items())}{f', {spills} use the stack' if spills > 2 else ''})" + (f": one pass takes {one:.3g} cycles" if one else ""))
         near = False; waits = [(share(e) * t[e] * price[e] / (c / n * whole), e) for e in seen]
         if limit and one:
-            least, chain = limit["throughput_least_cycles"], limit["chain_least_cycles"]; near = least > 0.75 * one
-            print(f"     The least possible: {least:.3g} cycles for {limit['throughput_part']}, {chain:.3g} for the longest dependency chain." + (" So only fewer instructions make it faster." if near else f" So break the chain: {steps(limit['chain'])}." if chain > 0.75 * one else " So the loop waits."))
+            least, chain = limit["throughput_least_cycles"], limit["chain_least_cycles"]; near = least > 0.75 * one; unsure = not near and chain <= 0.75 * one < chain + 5 * len(limit["not_known"])  # an instruction without data adds about 5 cycles at most
+            print(f"     The least possible: {least:.3g} cycles for {limit['throughput_part']}, {chain:.3g} for the longest dependency chain." + (" So only fewer instructions make it faster." if near else f" So break the chain: {steps(limit['chain'])}." if chain > 0.75 * one else "" if unsure else " So the loop waits."))
+            if unsure: print("     Both can be too low, because there is no data for " + ", ".join(sorted({text[int(a, 16) % 2**32].split()[0] for a in limit["not_known"]})) + ".")
             if near:
                 part = limit["throughput_part"]; busy = lambda p: not part[-1].isdigit() or any(q.rstrip("0123456789") == part.rstrip("0123456789") and set(q) <= set(part) for q in re.sub(r"\d\*", "", p).split("+"))
                 kinds = [f"{k} {op}" + f" ({p})" * bool(p) for (op, p), k in collections.Counter((text[x].split()[0], ports.get(x, "")) for x in path[l] if busy(ports.get(x, ""))).most_common(9)]
@@ -286,8 +313,8 @@ if missing := [k for k in ("src", "check", "run") if k not in conf]: p.error("th
 src = pathlib.Path(conf["src"]); os.makedirs("tmp/kept", exist_ok=True)
 if tuning: sys.exit(tune())
 left = lambda: float(conf["minutes"]) - (time.time() - conf["start"]) / 60 if "minutes" in conf else None
-if last and left() and left() > 2 and "asked" not in conf:
-    STORE.write_text(json.dumps({**conf, "asked": True})); sys.exit(f"Not yet: {left():.1f} minutes are left. The time after each call was {', '.join(f'{t:.4g}' for t in conf['times'])}. {src} is safe, so use the time: write the next version. If the small changes gave nothing, write a design with another algorithm or data layout. If three different designs gave nothing, call --last again: it then works. The last page gave this list:\n" + "\n".join(conf.get("next", [])))
+if last and left() and left() > 2 and (more := conf.setdefault("asked", len(conf["times"])) + 3 - len(conf["times"])) > 0:
+    STORE.write_text(json.dumps(conf)); sys.exit(f"Not yet: {left():.1f} minutes are left. --last works after {more} more calls with new versions. The time after each call was {', '.join(f'{t:.4g}' for t in conf['times'])}. {src} is safe, so use the time: if the small changes gave nothing, write a design with another algorithm or data layout. The last page gave this list:\n" + "\n".join(conf.get("next", [])))
 
 state = stop_search(60 if last else 0); codes = {"now": src.read_text(), **{n: pathlib.Path(f"tmp/{n}{src.suffix}").read_text() for n in names}}
 if state and state["from"] == codes["now"]:

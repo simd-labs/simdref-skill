@@ -93,7 +93,7 @@ The new design can lose its first race, because its values are not tuned. The ba
 
 ## 4. Use all of the time
 
-The first good version usually leaves a factor of 1.5 or more. A large speedup, or a round without a gain, is not a reason to stop. Each page prints the minutes that are left. Continue with new versions until 2 minutes are left. Then call `--last`. It prints a line that starts with `Finished:`. Put this line into your report: without it the work is not complete. An earlier `--last` prints the open list one time, and the second one does the check. Without a time limit, stop after three different designs in sequence without a gain.
+The first good version usually leaves a factor of 1.5 or more. A large speedup, or a round without a gain, is not a reason to stop. Each page prints the minutes that are left. Continue with new versions until 2 minutes are left. Then call `--last`. It prints a line that starts with `Finished:`. Put this line into your report: without it the work is not complete. An earlier `--last` prints the open list, and works after three more calls with new versions. Without a time limit, stop after three different designs in sequence without a gain.
 
 ## 5. A question without a code change
 
