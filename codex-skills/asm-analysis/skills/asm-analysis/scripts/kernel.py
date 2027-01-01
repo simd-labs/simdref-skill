@@ -94,13 +94,14 @@ def trial(codes, root, turns=3):
     for n, d in folder.items():
         shutil.copytree(".", d, ignore=lambda at, inside: {".git", "tmp"} & set(inside)); (d / src).write_text(codes[n])
     for step in ("build", "check"):
-        used = sum(os.times()[2:4])
+        used = sum(os.times()[2:4]); begin = time.time()
         for n, j in {n: start(step, d, f"{d}.log") for n, d in folder.items() if n not in fault}.items():
             if j.wait() in (-9, -24, 137, 152): fault[n] = f"DOES NOT END: the check used more than {conf.get('limit', 60)} s"
             elif j.returncode:
                 log = open(f"{folder[n]}.log").read().strip().splitlines() or [f"exit status {j.returncode}"]
                 fault[n] = f"{step.upper()} FAILED: " + ("\n    ".join([l for l in log if "error" in l][:4] or log[-1:]) if step == "build" else log[-1])[:700]
             elif step == "check" and n == "now": conf["limit"] = max(5, int(5 * (sum(os.times()[2:4]) - used)))
+        if (took := time.time() - begin) > 10: print(f"The {step} took {took:.0f} s. Each call waits for it. " + ("Make it shorter now: unroll and inline fully only the sizes that the test measures, and use plain loops in normal functions for the others." if step == "build" else "Use fewer or smaller cases, but keep the edge cases."))
     command = lambda n: ["env", "-C", str(folder[n]), *shlex.split(conf["run"])]
     return *race([n for n in codes if n not in fault], command, turns), fault, command
 
@@ -306,7 +307,7 @@ o = vars(p.parse_args()); names = o.pop("versions"); last = o.pop("last"); tunin
 stored = json.loads(STORE.read_text()) if STORE.exists() and not show else {}
 conf = {"build": "make -s", "pin": o["pin"] or stored.get("pin") or f"taskset -c {last_cpu()}", "arch": "", "start": begin, "times": [], **stored, **{k: v for k, v in o.items() if v is not None}, **{k: stored[k] for k in ("minutes",) if k in stored}}
 pin = shlex.split(conf["pin"])
-if conf["arch"] and not shutil.which("simdref"): p.error("--arch needs simdref 0.0.26 or later: pipx install simdref")
+if conf["arch"] and not shutil.which("simdref"): p.error("--arch needs simdref 0.0.28 or later: pipx install simdref")
 if show:
     find_events(); cmd = ["sh", "-c", f"{{ {show}\n}} > /dev/null"]; t = count(cmd, conf["events"]); print(f"{t['cycles']:.4g} user cycles, {t['wall']:.3g} s"); sys.exit(profile(cmd, t))
 if missing := [k for k in ("src", "check", "run") if k not in conf]: p.error("the first call needs --" + ", --".join(missing))

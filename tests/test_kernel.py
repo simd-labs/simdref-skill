@@ -58,6 +58,7 @@ def test_last_call_takes_a_tuned_version_that_lost_before(tmp_path):
     r = last_call(tmp_path, "test -x drive")
     assert r.returncode == 0, r.stderr
     assert "Finished: 40, 2 times faster" in r.stdout and "passed with 8 new seeds" in r.stdout, r.stdout
+    assert "The build took" not in r.stdout, r.stdout
     assert (tmp_path / "src" / "k.cpp").read_text() == SOURCE % 40
 
 
@@ -71,6 +72,11 @@ def test_last_call_reports_a_wrong_result(tmp_path):
     """The check passes one time for each folder, so only the last eight checks fail."""
     r = last_call(tmp_path, "test ! -e seen && touch seen")
     assert "THE CHECK FAILED" in r.stdout and "Finished" not in r.stdout, r.stdout + r.stderr
+
+
+def test_the_page_names_a_slow_build(tmp_path):
+    r = last_call(tmp_path, "test -x drive", build="sleep 11; g++ -o drive src/k.cpp")
+    assert "The build took 1" in r.stdout and "Finished" in r.stdout, r.stdout + r.stderr
 
 
 def test_an_early_last_call_works_after_three_more_calls(tmp_path):
