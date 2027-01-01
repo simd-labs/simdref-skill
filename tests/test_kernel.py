@@ -234,7 +234,7 @@ int main() {
 
 @pytest.mark.skipif(not COUNTERS or not Path("/sys/devices/cpu_core").exists(), reason="needs perf and a hybrid Intel processor")
 @pytest.mark.parametrize("source, passes, expected", [
-    (LONG_PATH, 20000000, r"One pass that runs alone takes at least \d+ cycles: .*k\.c:7 \d+ \((mul|add)sd.*\n     So [2-8] passes must be in work[^$]*1\. up to \d+%: steps of one element .*K = [2-8] "),
+    (LONG_PATH, 20000000, r"One pass that runs alone takes at least \d+ cycles: .*k\.c:7 \d+ \((mul|add)sd.*\n     So \d+ passes must be in work.* So write [2-8] vectors side by side\.[^$]*1\. up to \d+%: steps of one element .*K = [2-8] "),
     (SHORT_LOOP, 120000000, r"(makes about \d passes each time|It starts when a loop inside it ends)[^$]*\d\. up to \d+%: the start and the end of a short loop"),
     (X87, 300000000, r"for the longest dependency chain\.\n     Both can be too low, because there is no data for .*fldt"),
 ])

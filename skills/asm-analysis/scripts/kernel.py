@@ -279,10 +279,10 @@ def profile(cmd, t):
             elif chain > 0.75 * one: named[l] = c / n * (1 - least / one); gains.append((named[l], f"dependency chain of the loop at {by_line(path[l], lambda x: 1, 2)}: more accumulators, or independent elements at the same time"))
             else:
                 alone = limit["path_least_cycles"]; slow = min(one, alone, alone * len(path[l]) / 100)  # the core holds about 100 instructions that wait
-                idle = min(slow - least, one - least - one * sum(w for w, e in waits if CAUSES[e][2])) / one; k = min(8, math.ceil(alone / least))
+                idle = min(slow - least, one - least - one * sum(w for w, e in waits if CAUSES[e][2])) / one; passes = math.ceil(alone / least); k = min(8, passes)
                 print(f"     One pass that runs alone takes at least {alone:.3g} cycles: {steps(limit['path'])}.")
                 if idle > 0.1:
-                    print(f"     So {k} passes must be in work at the same time, which are {k * len(path[l])} instructions, and the core holds about 100 that wait.")
+                    print(f"     So {passes} passes must be in work at the same time. These are {passes * len(path[l])} instructions, and the core alone holds about 100 that wait. So write {k} vectors side by side.")
                     named[l] = c / n * idle; gains.append((named[l], f"steps of one element that wait for each other in the loop at {by_line(path[l], lambda x: 1, 2)}: do step 1 for K vectors, then step 2 for all K, and so on, with K = {k} as a parameter (the compiler keeps this order), or make the path in the list above shorter"))
                 inside = [s for s in spans if s != l and l[0] <= s[0] and s[1] <= l[1]]; times = often(l) / often(around[l]) if around[l] and often(around[l]) else 99
                 if (rest := (one - max(least, slow)) / one - sum(w for w, e in waits if CAUSES[e][2])) > 0.2 and (inside or times < 12):
