@@ -9,7 +9,7 @@
       "name": "asm-analysis",
       "source": "./",
       "description": "Makes compiled C and C++ code faster. One command builds, checks and compares versions, tunes their parameters, and shows what the hot loops wait for, with the least cycles from simdref. Tested on Intel Ice Lake. Also explains assembly listings with cited latency and CPI.",
-      "version": "0.0.6",
+      "version": "0.0.7",
       "homepage": "https://github.com/simd-labs/simdref-skill",
       "license": "GPL-3.0-or-later"
     }

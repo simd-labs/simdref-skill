@@ -29,7 +29,7 @@ One command does a full round in about 10 seconds. You write versions of the sou
     python3 DIR/scripts/kernel.py --last    # in the last 2 minutes: collect the background search, check with 8 seeds
 
 - `DIR` is the folder of this file. Work on Linux with `perf`, hardware counters and `kernel.perf_event_paranoid` of 1 or less, in a new small folder with only the source file, its headers and the test program: the script builds each version in a copy of the current folder. At the end, copy the source file back to the project. `--arch` is the `simdref` name of the core, such as `ICX`, `MTL-P` or `ZEN4`.
-- `--check` is a command that fails for a wrong result. `--run` prints its time first. When the project has no such commands, write one small program for both before the first call: it compares the function with a copy of the original, on random inputs and on the edge cases of the contract.
+- `--check` is a command that fails for a wrong result. `--run` prints its time for one element first. Both can be scripts: they start in the folder of each version. When the project has no such commands, write one small program for both before the first call: it compares the function with a copy of the original, on random inputs and on the edge cases of the contract. Keep the check below 5 seconds: each round runs it, and `--last` runs it 8 times. `--build` is the build command (`make -s` when it is not given).
 - `a` is the file `tmp/a.cpp`, a full replacement of the source file. `{seed}` becomes a new random seed. `--minutes` is the time for the work. The first call sets it.
 - Write each number that only changes the speed as a parameter: block size, unroll factor, prefetch distance, table size, cell size, threshold, 0/1 for a choice.
 
@@ -38,6 +38,32 @@ One command does a full round in about 10 seconds. You write versions of the sou
       #endif
 
   While you think, the script searches better values in the background (up to 150 s), also for the versions that lost. The next call puts them into the source file and into your new versions. So never sweep values yourself, and never use a call only for values. A number that the result depends on (degree, tolerance, size limit of the contract) is a `constexpr`, not a parameter.
+
+## A large project, or a run of more than 10 seconds
+
+Do not repeat the full run. Sample it one time, work on a small copy of the hot function, and race the old and the new program at the end. Before the first edit, copy the original program and library: the race and the check need them.
+
+1. Start the usual run in the background, and write one sample file for each 5 seconds of it. Read the newest complete file, the first one after 5 seconds:
+
+       rm -f /tmp/hot.2*
+       perf record -q -F 199 --switch-output=5s -o /tmp/hot -p PID &
+       f=$(ls /tmp/hot.2* | tail -n 1)
+       perf report -i $f --stdio --no-inline --sort dso
+       perf report -i $f --stdio --no-inline --percent-limit 1
+
+   Many programs start with a long initialization: they read files, plan an FFT, or build a table or a tree. Its functions are then on top, and not the hot loop. While it runs, find the loop in the source. Read the next files until its functions are on top, then stop `perf record`. The initialization is a stage too, but its share is the one in a usual run, not in a short test.
+
+   The first report gives each library as one stage: the many small functions of an FFT or BLAS library are not in the second report. Write one line for each stage with its share `s`. A stage can make the run at most `1 / (1 - s)` times faster.
+2. First remove work that the result does not need. For each stage above 5 %, libraries included, read the code that calls it: results that nobody reads, input that is always zero, a copy, a sort or a set-up that repeats. Make such a change directly in the project, without the small folder. Check it with a small program that runs the same inputs through the old and the new library. Write the answer for each stage before you continue with step 3.
+3. Then copy the hot function and the code that it calls into the source file of the small folder. Keep only the types and the template values in the name that `perf` prints. Use the compiler flags of the original file, from `compile_commands.json` or from the verbose output of the build, and `-g`. Compile the copy of the original and the test program one time, to object files outside of the build command, because each round needs several builds.
+4. The test program needs the conditions of the real call: sizes, value ranges, order, tables and the part of hits. They decide what the largest cause is. Read them at the place of the call, or write the arguments to a file in the real run with a few temporary lines. With such a file, the small folder needs no initialization. It also needs the same number of threads on the same cores (`--pin "taskset -c 6,7"`), each thread with its own copy of the data. A version with more instructions can win alone and lose when two threads share one core. In the first page of the script, the same loop must be the hot one as in the sample.
+5. Put the first version that wins into the project at once, for all its types and template values, with the changes that it needs in its callers (alignment, free space at the end). Build only the necessary target, in the background, while you continue. Then run the old and the new program in turns, five short runs each, and compare the smallest number of cycles of the changed functions and those that they call. Do not compare the time or the cycles of the whole run: other programs and the clock can change the time by a factor of 2, and a long initialization hides the gain. Let the loop run for 3 seconds or more. When one run takes minutes, give both programs the same smaller number of steps, load the result of the initialization from a file (FFTW wisdom, a saved table), or do two runs each.
+
+       taskset -c N perf record -q -F 199 -e cycles:u -o /tmp/run PROGRAM
+       perf report -i /tmp/run --stdio --no-inline -F period,sym
+
+   Use the same core `N` for both programs. Keep the low rate: at 999 samples each second the kernel can drop more than half of the cycles, and the comparison is then wrong. When the gain is not there, the small folder does not have the conditions of step 4. When it is there, sample the new program as in step 1: another function can be the hot one now.
+6. Two project builds take a part of your time: subtract them from `--minutes`. After `--last`, put the final version into the project, run the tests of this function, and race the old and the new program again. Keep only changes that win there.
 
 ## 1. First call: two different designs
 
@@ -57,7 +83,7 @@ The page ends with a list: "Next versions, the largest possible gain first". Wri
   - `float` or smaller integers where the contract permits: two times the elements in each vector.
   - Each value one time: symmetric pairs, sums that move from one element to the next, results for groups.
 
-`simdref NAME --arch ICX` prints the cost of an instruction.
+`simdref NAME --arch ICX` prints the cost of an instruction. `simdref llm op NAME` prints what it does, exactly (`simdref` 0.0.27 or later; an older one prints a search without results). Read it before you use or explain an instruction, unless you can write each element of its result from memory. Most errors are in the bits of an immediate, the order of the sources, saturation and signs, and pairs of elements. Some new instructions have no such text: run them one time on known values.
 
 ## 3. When the last two calls gave less than 2 %
 

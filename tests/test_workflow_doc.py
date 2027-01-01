@@ -2,6 +2,8 @@
 import json
 import math
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -47,3 +49,13 @@ def test_workflow_example_numbers_match_the_catalog():
     entry = json.loads(result.output)["results"][0]["timing"]["ZEN4"]
     match = re.search(r"reads `lat=([\d.]+) cpi=([\d.]+)`", WORKFLOW_DOC.read_text())
     assert (entry["lat"], entry["cpi"]) == (float(match.group(1)), float(match.group(2)))
+
+
+def test_the_command_for_the_meaning_of_an_instruction_prints_its_operation():
+    """SKILL.md: the command prints the operation, for an x86 and for an Arm instruction."""
+    command = re.search(r"`(simdref llm op NAME)`", (REPO / "skill" / "SKILL.md").read_text())[1]
+    if not shutil.which("simdref") or subprocess.run(["simdref", "llm", "op", "--help"], capture_output=True, text=True).stdout.find("pseudocode") < 0:
+        pytest.skip("no simdref 0.0.27")
+    for name, words in {"vpdpbusds": "SIGNED_DWORD_SATURATE", "histseg": "op2[i]"}.items():
+        page = subprocess.run(command.replace("NAME", name), shell=True, capture_output=True, text=True).stdout
+        assert words in page, page
