@@ -158,7 +158,7 @@ def test_show_names_the_wait_for_an_earlier_result_or_for_data_and_changes_no_fi
     r = subprocess.run([sys.executable, str(SCRIPT), "--show", "'./k prog' < /dev/null | cat"], cwd=tmp_path, capture_output=True, text=True)
     assert r.returncode == 0 and "in the loop at k.c:3" in r.stdout and "Work of one run" in r.stdout, r.stdout + r.stderr
     assert sorted(p.name for p in tmp_path.iterdir()) == before
-    if "Use of the core" in r.stdout: assert ("wait for the result of an earlier one" in r.stdout) == waits, r.stdout
+    if "Use of the core" in r.stdout: assert ("wait for the result of an earlier one" in re.search(r"^  1\. .*", r.stdout, re.M)[0]) == waits, r.stdout
     if any(Path("/sys/bus/event_source/devices").glob("cpu*/events/topdown-mem-bound")):
         assert (int(re.search(r"(\d+)% waits for data alone|$", r.stdout)[1] or -1) > 30) == data and "waits for data alone" in r.stdout, r.stdout
 
