@@ -1,6 +1,6 @@
 {
   "name": "asm-analysis",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "description": "Makes compiled C and C++ code faster. One command builds, checks and compares versions, tunes their parameters, and shows what the hot loops wait for, with the least cycles from simdref. Tested on Intel Ice Lake. Also explains assembly listings with cited latency and CPI.",
   "author": {
     "name": "Marco Barbone",

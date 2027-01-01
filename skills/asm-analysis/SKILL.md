@@ -22,14 +22,14 @@ description: |-
 
 # Make compiled code faster
 
-One command does a full round in about 10 seconds. You write versions of the source file. The script does the rest: builds, checks, timing, parameter values and profiles. Do not write your own scripts for these.
+One command does a full round in about 10 seconds. You write versions of the source file. The script does the rest: builds, checks, timing, parameter values and profiles. Do not write your own scripts for these. For a question without a code change (what limits this program, what does this instruction do), go to section 5.
 
     python3 DIR/scripts/kernel.py --src src/kernel.cpp --check "./drive check {seed}" --run "./drive time" --arch ICX --minutes 14 a b
     python3 DIR/scripts/kernel.py c d       # later calls: only the names of the new versions
     python3 DIR/scripts/kernel.py --last    # in the last 2 minutes: collect the background search, check with 8 seeds
 
 - `DIR` is the folder of this file. Work on Linux with `perf`, hardware counters and `kernel.perf_event_paranoid` of 1 or less, in a new small folder with only the source file, its headers and the test program: the script builds each version in a copy of the current folder. At the end, copy the source file back to the project. `--arch` is the `simdref` name of the core, such as `ICX`, `MTL-P` or `ZEN4`.
-- `--check` is a command that fails for a wrong result. `--run` prints its time for one element first. Both can be scripts: they start in the folder of each version. When the project has no such commands, write one small program for both before the first call: it compares the function with a copy of the original, on random inputs and on the edge cases of the contract. Keep the check below 5 seconds: each round runs it, and `--last` runs it 8 times. `--build` is the build command (`make -s` when it is not given).
+- `--check` is a command that fails for a wrong result. `--run` prints its time for one element first. It takes the time from the clock, not from processor counters, because the script uses these. Both can be scripts: they start in the folder of each version, which has all files of the current folder except `tmp/`. When the project has no such commands, write one small program for both before the first call: it compares the function with a copy of the original, on random inputs and on the edge cases of the contract. Keep the check below 5 seconds: each round runs it, and `--last` runs it 8 times. `--build` is the build command (`make -s` when it is not given).
 - `a` is the file `tmp/a.cpp`, a full replacement of the source file. `{seed}` becomes a new random seed. `--minutes` is the time for the work. The first call sets it.
 - Write each number that only changes the speed as a parameter: block size, unroll factor, prefetch distance, table size, cell size, threshold, 0/1 for a choice.
 
@@ -67,7 +67,11 @@ Do not repeat the full run. Sample it one time, work on a small copy of the hot 
 
 ## 1. First call: two different designs
 
-Do not measure or profile the slow original first. Read the contract. Find the least work for each element: what can be computed one time, shared, sorted, put into a table, or skipped with a cheap test? Then write two complete designs that differ in the algorithm or the data layout, both for the widest vectors of the machine. Send both in the first call.
+Do not measure or profile the slow original first. Read the contract. Find the least work for each element: what can be computed one time, shared, sorted, put into a table, or skipped with a cheap test? Then write two complete designs that differ in the algorithm or the data layout, both for the widest vectors that the build flags permit. Send both in the first call.
+
+The machine of the test can have wider vectors than the flags permit, for example AVX-512 with `-march=haswell`. Code that uses them stops with an illegal instruction on the processors that the build is for. So use them only in a second version of the function, behind `__builtin_cpu_supports`, and keep the first version for the other processors. Test both. Without this test at run time, use them only when the user wants the program for this machine alone.
+
+A version must accept each input that the original accepts. When it needs a new limit, for example an input below 4 GiB for 32-bit positions, test the limit in the code and stop with an error or use the old path. A comment is not enough: the program then gives a wrong result without a message.
 
 When most elements take one short path and a few take a long one (a new key, a collision, a match), do not mix them in one loop. A first loop handles a block of 64 to 512 elements without branches, for the short path only, and writes the indices of the other elements to a list (`compress`). A second loop handles the list.
 
@@ -100,9 +104,15 @@ The new design can lose its first race, because its values are not tuned. The ba
 
 ## 4. Use all of the time
 
-The first good version usually leaves a factor of 1.5 or more. A large speedup, or a round without a gain, is not a reason to stop. Each page prints the minutes that are left. Continue with new versions until 2 minutes are left. Then call `--last`. It prints a line that starts with `Finished:`. Put this line into your report: without it the work is not complete. Without a time limit, stop after three different designs in sequence without a gain.
+The first good version usually leaves a factor of 1.5 or more. A large speedup, or a round without a gain, is not a reason to stop. Each page prints the minutes that are left. Continue with new versions until 2 minutes are left. Then call `--last`. It prints a line that starts with `Finished:`. Put this line into your report: without it the work is not complete. An earlier `--last` prints the open list one time, and the second one does the check. Without a time limit, stop after three different designs in sequence without a gain.
 
 ## 5. A question without a code change
+
+To find what limits a program, give the script the shell command that runs it. It builds nothing and changes no file:
+
+    python3 DIR/scripts/kernel.py --show "./prog < input.txt" --arch ICX
+
+The list at the end names the causes, the largest first, with the part of the time that each one takes. Each loop has its own causes below its title, so the answer for one loop can be different from the answer for the whole program. Answer from this page, and do not write your own `perf` scripts. Run it one time for each program, or for each of two versions that you compare. It runs the command four times or more, on one core: for a run of more than 10 seconds use a smaller input, and for more threads give their cores with `--pin "taskset -c 6,7"`.
 
 To explain a listing, or to find the cost of its instructions or a replacement for one of them, follow `references/workflow.md`.
 

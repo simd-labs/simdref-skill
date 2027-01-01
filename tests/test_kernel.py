@@ -1,6 +1,7 @@
 """scripts/kernel.py: the calls that replace the source file."""
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -40,14 +41,14 @@ def call(folder, *options, before=()):
     return subprocess.run([*before, sys.executable, str(SCRIPT), *options], cwd=folder, env=env, capture_output=True, text=True)
 
 
-def last_call(folder, check, original=80):
+def last_call(folder, check, original=80, **more):
     project(folder)
     lost = {"name": "x", "from": SOURCE % 80, "text": SOURCE % 40, "time": 40, "tested": 3, "tried": []}
     now = {"name": "now", "from": SOURCE % 50, "text": SOURCE % 50, "time": 50, "tested": 3, "tried": [], "others": [lost]}
     (folder / "tmp" / "tune.json").write_text(json.dumps(now))
     (folder / "tmp" / "kept").mkdir()
     (folder / "tmp" / "kept" / "0.cpp").write_text(SOURCE % original)
-    options = {"src": "src/k.cpp", "build": "g++ -o drive src/k.cpp", "check": check, "run": "./drive", "times": [50], "search": 0, "events": [], "slots": False, "work": []}
+    options = {"src": "src/k.cpp", "build": "g++ -o drive src/k.cpp", "check": check, "run": "./drive", "times": [50], "search": 0, "events": [], "group": "", "work": [], **more}
     (folder / "tmp" / "kernel.json").write_text(json.dumps(options))
     return call(folder, "--last")
 
@@ -69,6 +70,13 @@ def test_last_call_reports_a_wrong_result(tmp_path):
     """The check passes one time for each folder, so only the last eight checks fail."""
     r = last_call(tmp_path, "test ! -e seen && touch seen")
     assert "THE CHECK FAILED" in r.stdout and "Finished" not in r.stdout, r.stdout + r.stderr
+
+
+def test_an_early_last_call_is_refused_one_time(tmp_path):
+    r = last_call(tmp_path, "test -x drive", minutes=100)
+    assert r.returncode == 1 and "Not yet" in r.stderr, r.stdout + r.stderr
+    r = call(tmp_path, "--last")
+    assert r.returncode == 0 and "passed with 8 new seeds" in r.stdout, r.stdout + r.stderr
 
 
 def test_first_call_keeps_the_original_source(tmp_path):
@@ -123,6 +131,25 @@ def test_the_profile_finds_the_program_that_a_run_script_starts(tmp_path):
     (tmp_path / "score").chmod(0o755)
     r = call(tmp_path, "--src", "src/k.cpp", "--build", "g++ -O1 -g -o drive src/k.cpp", "--check", "true", "--run", "./score")
     assert r.returncode == 0 and "in the loop at k.cpp:4" in r.stdout, r.stdout + r.stderr
+    state = json.loads((tmp_path / "tmp" / "kernel.json").read_text())
+    state.pop("group", None)
+    (tmp_path / "tmp" / "kernel.json").write_text(json.dumps({**state, "slots": True}))  # as version 0.0.7 writes it
+    r = call(tmp_path)
+    assert r.returncode == 0 and "in the loop at k.cpp:4" in r.stdout, r.stdout + r.stderr
+
+
+@pytest.mark.skipif(not COUNTERS, reason="needs perf and hardware counters")
+@pytest.mark.parametrize("loop, waits, data", [("x = x * 7 + i;", True, False), ("v[i & 1023] = i;", False, False), ("v[i * 2654435761 >> 9 & 0xffffff]++, i += 9;", False, True)])
+def test_show_names_the_wait_for_an_earlier_result_or_for_data_and_changes_no_file(tmp_path, loop, waits, data):
+    (tmp_path / "k.c").write_text("unsigned long v[1 << 24], x;\nint main() {\n  for (unsigned long i = 0; i < 300000000; i++) LOOP\n  __builtin_printf(\"%lu\\n\", x + v[5]);\n}\n".replace("LOOP", loop))
+    subprocess.run(["gcc", "-O2", "-g", "-o", "k prog", "k.c"], cwd=tmp_path, check=True)
+    before = sorted(p.name for p in tmp_path.iterdir())
+    r = subprocess.run([sys.executable, str(SCRIPT), "--show", "'./k prog' < /dev/null | cat"], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0 and "in the loop at k.c:3" in r.stdout and "Work of one run" in r.stdout, r.stdout + r.stderr
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+    if "Use of the core" in r.stdout: assert ("wait for the result of an earlier one" in r.stdout) == waits, r.stdout
+    if any(Path("/sys/bus/event_source/devices").glob("cpu*/events/topdown-mem-bound")):
+        assert (int(re.search(r"(\d+)% waits for data alone|$", r.stdout)[1] or -1) > 30) == data and "waits for data alone" in r.stdout, r.stdout
 
 
 def test_without_hardware_counters_the_message_names_the_cause(tmp_path):
