@@ -2,8 +2,8 @@
 
 Single source of truth: the `skill/` directory at the repo root.
 Per-agent SKILL.md is built by concatenating
-`frontmatter/<agent>.yaml` + body + `install/<agent>.md`. References
-and agent-specific assets are copied verbatim. The output trees stay
+`frontmatter/<agent>.yaml` + body + `install/<agent>.md`. References,
+scripts and agent-specific assets are copied verbatim. The output trees stay
 committed so plugin install URLs keep resolving.
 """
 
@@ -51,11 +51,9 @@ def stamp(agent: str, out_root: Path, extras: list[tuple[Path, str]]) -> None:
     out_root.mkdir(parents=True, exist_ok=True)
     (out_root / "SKILL.md").write_text(render_skill_md(agent))
 
-    refs_src = SRC / "references"
-    refs_dst = out_root / "references"
-    if refs_dst.exists():
-        shutil.rmtree(refs_dst)
-    shutil.copytree(refs_src, refs_dst)
+    for name in ("references", "scripts"):
+        shutil.rmtree(out_root / name, ignore_errors=True)
+        shutil.copytree(SRC / name, out_root / name, ignore=shutil.ignore_patterns("__pycache__"))
 
     for src, rel in extras:
         dst = out_root / rel

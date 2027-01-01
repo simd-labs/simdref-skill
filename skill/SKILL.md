@@ -1,8 +1,59 @@
-# asm-analysis
+# Make compiled code faster
 
-Entrypoint for the shared simdref assembly analysis workflow.
+One command does a full round in about 10 seconds. You write versions of the source file. The script does the rest: builds, checks, timing, parameter values and profiles. Do not write your own scripts for these.
 
-Before doing any assembly analysis, read and follow
-`references/workflow.md`. Treat that file as the source of truth for the
-compile → objdump/-S → simdref annotate → simdref llm batch → proposal
-pipeline.
+    python3 DIR/scripts/kernel.py --src src/kernel.cpp --check "./drive check {seed}" --run "./drive time" --arch ICX --minutes 14 a b
+    python3 DIR/scripts/kernel.py c d       # later calls: only the names of the new versions
+    python3 DIR/scripts/kernel.py --last    # in the last 2 minutes: collect the background search, check with 8 seeds
+
+- `DIR` is the folder of this file. Work on Linux with `perf`, hardware counters and `kernel.perf_event_paranoid` of 1 or less, in a new small folder with only the source file, its headers and the test program: the script builds each version in a copy of the current folder. At the end, copy the source file back to the project. `--arch` is the `simdref` name of the core, such as `ICX`, `MTL-P` or `ZEN4`.
+- `--check` is a command that fails for a wrong result. `--run` prints its time first. When the project has no such commands, write one small program for both before the first call: it compares the function with a copy of the original, on random inputs and on the edge cases of the contract.
+- `a` is the file `tmp/a.cpp`, a full replacement of the source file. `{seed}` becomes a new random seed. `--minutes` is the time for the work. The first call sets it.
+- Write each number that only changes the speed as a parameter: block size, unroll factor, prefetch distance, table size, cell size, threshold, 0/1 for a choice.
+
+      #ifndef BLOCK
+      #define BLOCK 512
+      #endif
+
+  While you think, the script searches better values in the background (up to 150 s), also for the versions that lost. The next call puts them into the source file and into your new versions. So never sweep values yourself, and never use a call only for values. A number that the result depends on (degree, tolerance, size limit of the contract) is a `constexpr`, not a parameter.
+
+## 1. First call: two different designs
+
+Do not measure or profile the slow original first. Read the contract. Find the least work for each element: what can be computed one time, shared, sorted, put into a table, or skipped with a cheap test? Then write two complete designs that differ in the algorithm or the data layout, both for the widest vectors of the machine. Send both in the first call.
+
+When most elements take one short path and a few take a long one (a new key, a collision, a match), do not mix them in one loop. A first loop handles a block of 64 to 512 elements without branches, for the short path only, and writes the indices of the other elements to a list (`compress`). A second loop handles the list.
+
+## 2. Each next call: remove the largest cause on the page
+
+The page ends with a list: "Next versions, the largest possible gain first". Write one to three versions, each with one idea for the first entries. Start from the source file: it has the best version with the tuned values. Write an idea as code at once: a round costs 10 seconds, less than a long consideration.
+
+- "The loop waits" means that the instructions are not the limit. Remove what the loop waits for.
+- "Only fewer instructions make it faster" means that the loop runs as fast as the core can. Reordering, alignment, prefetch and more unrolling give nothing there. Change the work:
+  - Count which part of the computed values enters the result. If it is below one half, the largest gain is a better filter: finer cells, sorted input, an early test for a full vector, `compress` of the survivors before the costly part.
+  - One instruction for many candidates: keep keys, tags, limits or boxes together in one cache line, as the smallest integers that can only err on the safe side. Test 8 to 64 of them with one compare. Then check the survivors exactly.
+  - A shorter formula: a table in registers with a lower degree, range reduction that needs fewer operations, an estimate with one correction step, no work that the accuracy limit does not need.
+  - `float` or smaller integers where the contract permits: two times the elements in each vector.
+  - Each value one time: symmetric pairs, sums that move from one element to the next, results for groups.
+
+`simdref NAME --arch ICX` prints the cost of an instruction.
+
+## 3. When the last two calls gave less than 2 %
+
+Stop the small changes: they stay below 2 %. Now a longer consideration is worth its time. The page has a line "Work for one element" with the measured cycles, instructions, floating-point operations, loads and stores. Write down the least that the contract needs for one element, from the best algorithm that you know: operations / (lanes x 2) for floating-point work, one load for each input, one store for each result. Then compare the two lines, number by number. The largest quotient names the next design:
+
+- Too many operations: lanes with a rejected candidate, a formula with too many terms, a value that is computed two times.
+- Too many loads or stores: elements that move through memory more than one time, a build step that repeats, values that a register can keep.
+- Too few lanes: a part that is still scalar, partly filled vectors at the ends of short loops.
+- Few operations but many cycles: dependencies, wrong predictions, cache misses. The list on the page names the loop.
+
+Write a new design from zero that does not have the largest of these. A patch of the current version is not a new design. When all quotients are below 1.5, only a formula with fewer operations helps.
+
+The new design can lose its first race, because its values are not tuned. The background search also tunes the versions that lost. A tuned one comes back into the race with a `+` after its name. The page shows where its time goes, so repair it one time before you drop it.
+
+## 4. Use all of the time
+
+The first good version usually leaves a factor of 1.5 or more. A large speedup, or a round without a gain, is not a reason to stop. Each page prints the minutes that are left. Continue with new versions until 2 minutes are left. Then call `--last`. It prints a line that starts with `Finished:`. Put this line into your report: without it the work is not complete. Without a time limit, stop after three different designs in sequence without a gain.
+
+## 5. A question without a code change
+
+To explain a listing, or to find the cost of its instructions or a replacement for one of them, follow `references/workflow.md`.

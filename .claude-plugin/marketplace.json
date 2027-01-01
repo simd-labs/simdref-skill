@@ -8,8 +8,8 @@
     {
       "name": "asm-analysis",
       "source": "./",
-      "description": "Compile -> objdump -> simdref annotate pipeline. Cites latency/CPI from uops.info, proposes intrinsic-level rewrites. Triggers on 'why is this slow', 'vectorise this', 'look at the asm', and other performance prompts.",
-      "version": "0.0.5",
+      "description": "Makes compiled C and C++ code faster. One command builds, checks and compares versions, tunes their parameters, and shows what the hot loops wait for, with the least cycles from simdref. Tested on Intel Ice Lake. Also explains assembly listings with cited latency and CPI.",
+      "version": "0.0.6",
       "homepage": "https://github.com/simd-labs/simdref-skill",
       "license": "GPL-3.0-or-later"
     }

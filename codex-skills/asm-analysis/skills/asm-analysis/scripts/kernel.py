@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""One round of optimization in one call.
+
+kernel.py [OPTIONS] [VERSION ...]
+
+VERSION NAME is the file tmp/NAME.cpp, a full replacement of the source file. The call builds and checks all versions at the same time, runs them in turns against the current source, copies the fastest correct one over the source file, and prints where its time goes. Without a VERSION it measures the current source.
+
+After the call, a background search changes the parameters of the source for up to 150 s. A parameter is a number in this form:
+    #ifndef BLOCK
+    #define BLOCK 512
+    #endif
+The next call stops the search and takes its result into the source file and into the new versions. --last waits for the result and checks the source with 8 seeds.
+
+The build must work in a copy of the current folder. Compile with -g. The first number that the run prints is its time, lower is better; without a number the user cycles count. The script corrects the time for changes of the clock frequency. tmp/kernel.json stores the options: give them in the first call only. tmp/kept has the original (0) and the best version after each call."""
+import argparse, bisect, collections, difflib, json, os, pathlib, random, re, shlex, shutil, signal, statistics, subprocess, sys, tempfile, time
+
+PMU = "cpu_core" if os.path.isdir("/sys/devices/cpu_core") else "cpu"
+DATA = "smaller data, data in the order of use, blocks that fit the cache, or prefetch"
+CAUSES = {  # event: (cycles for one event, order of magnitude; name; what removes it)
+    "branch-misses": (17, "wrong branch predictions", "no branch on data: masks, compress, always store and advance by the count, or sort into groups first"),
+    "cycle_activity.stalls_l1d_miss": (1, "waits for data that is not in L1", DATA), "memory_activity.stalls_l1d_miss": (1, "waits for data that is not in L1", DATA),
+    "cycle_activity.stalls_l2_miss": (1, "of these, data that is not in L2", ""), "memory_activity.stalls_l2_miss": (1, "of these, data that is not in L2", ""),
+    "exe_activity.bound_on_stores": (1, "waits for a full store buffer", "fewer or wider stores, no clearing of memory that is written again, or a small buffer for each target"),
+    "dtlb_load_misses.walk_active": (0.5, "page walks", "huge pages, or less memory in use at a time"), "ld_blocks.store_forward": (12, "loads that wait for an earlier store of another width", "the same width for the store and the load, or no trip through memory"),
+    "mem_inst_retired.split_loads": (1, "loads across two cache lines", "aligned arrays"), "mem_inst_retired.split_stores": (2, "stores across two cache lines", "a short first step up to the alignment"),
+    "arith.divider_active": (0.5, "divider", "one division for many elements, or an estimate with a Newton step"), "arith.div_active": (0.5, "divider", "one division for many elements, or an estimate with a Newton step")}
+LANES = {f"fp_arith_inst_retired.{e}": n for e, n in {"scalar_double": 1, "scalar_single": 1, "128b_packed_double": 2, "128b_packed_single": 4, "256b_packed_double": 4, "256b_packed_single": 8, "512b_packed_double": 8, "512b_packed_single": 16}.items()}
+WORK = {"mem_inst_retired.all_loads": "loads", "mem_inst_retired.all_stores": "stores", "branch-misses": "wrong branch predictions"}
+PARAMETER = re.compile(r"^#ifndef (\w+)[ \t]*\n[ \t]*#[ \t]*define \1[ \t]+(\d+(?:\.\d*)?)(?=[fuUlL]*[ \t]*(?://.*|/\*.*)?$)", re.M)
+SLOTS = "{" + ",".join(f"{PMU}/{e}/" for e in ("slots", "topdown-retiring", "topdown-bad-spec", "topdown-fe-bound", "topdown-be-bound")) + "}:u"
+TUNE = pathlib.Path("tmp/tune.json"); STORE = pathlib.Path("tmp/kernel.json")
+run = lambda *a, **k: subprocess.run(a, capture_output=True, text=True, **k)
+percent = lambda x: f"{x:.0%}"
+folder_name = lambda version: re.sub(r"\W", "_", version)
+parameters = lambda text: dict(PARAMETER.findall(text))
+
+
+def last_cpu():
+    """The last CPU that this process may use. On a hybrid processor it is a fast core, because PMU counts only there."""
+    cpus = os.sched_getaffinity(0)
+    if PMU == "cpu_core": cpus &= {c for part in pathlib.Path("/sys/devices/cpu_core/cpus").read_text().split(",") for a, b in [(part.split("-") * 2)[:2]] for c in range(int(a), int(b) + 1)}
+    return max(cpus)
+
+
+def with_values(text, values):
+    for k, v in values.items(): text = re.sub(rf"(?m)^(#ifndef {k}[ \t]*\n[ \t]*#[ \t]*define {k}[ \t]+)\d+(\.\d*)?", rf"\g<1>{v}", text)
+    return text
+
+
+def neighbours(v):
+    if "." in v: return [str(round(float(v) * f, 4)) for f in (1.25, 0.8)] if float(v) else []
+    x = int(v); near = [2 * x, x // 2] + ([x + 1, x - 1] if x <= 32 else [3 * x // 2, 3 * x // 4])
+    return [str(n) for n in dict.fromkeys(near) if n >= 0 and n != x]
+
+
+def count(cmd, events):
+    """Time that the command prints, wall time, and counters of one run. The events share the counters in turns."""
+    spec = ["task-clock", "page-faults", f"{PMU}/cycles/k", f"{PMU}/cycles/u", f"{PMU}/instructions/u", *(f"{PMU}/{e}/u" for e in events)]
+    start = time.perf_counter(); r = run(*pin, "perf", "stat", "-x;", *[a for e in spec for a in ("-e", e)], "--", *cmd); wall = time.perf_counter() - start
+    if r.returncode: sys.exit(f"{shlex.join(cmd)}: exit status {r.returncode}: {(r.stdout + r.stderr)[-400:]}")
+    v = [float(f[0]) if f[0][:1].isdigit() else 0.0 for f in (l.split(";") for l in r.stderr.splitlines()) if len(f) > 4]
+    if not v[3]: sys.exit("perf counts no cycles here. The script needs a machine with hardware counters. Many virtual machines have none.")
+    printed = re.search(r"\d+\.?\d*(e[-+]?\d+)?", r.stdout); clock = (v[2] + v[3]) / v[0] / 1e6 if printed else 1; conf.setdefault("clock", clock)
+    return {"time": (float(printed[0]) if printed else v[3]) * clock / conf["clock"], "wall": wall, "faults": v[1], "kernel": v[2], "cycles": v[3], "instructions": v[4], **dict(zip(events, v[5:]))}
+
+
+def start(step, folder, log):
+    limit = f"ulimit -t {conf.get('limit', 60)}; " if step == "check" else ""  # seconds of CPU time: a version can loop without end
+    return subprocess.Popen(["nice", "sh", "-c", limit + conf[step].replace("{seed}", str(random.randrange(1, 10**6)))], cwd=folder, stdout=open(log, "w"), stderr=subprocess.STDOUT)
+
+
+def trial(codes, root, turns=3):
+    """Build and check all versions at the same time. Then measure them in turns: all one time, those near the best in each turn, and always the current source."""
+    shutil.rmtree(root, ignore_errors=True); folder = {n: pathlib.Path(root, folder_name(n)) for n in codes}; fault = {}; runs = {}
+    for n, d in folder.items():
+        shutil.copytree(".", d, ignore=lambda at, inside: {".git", "tmp"} & set(inside)); (d / src).write_text(codes[n])
+    for step in ("build", "check"):
+        begin = time.time()
+        for n, j in {n: start(step, d, f"{d}.log") for n, d in folder.items() if n not in fault}.items():
+            if j.wait() in (-9, -24, 137, 152): fault[n] = f"DOES NOT END: the check used more than {conf.get('limit', 60)} s"
+            elif j.returncode:
+                log = open(f"{folder[n]}.log").read().strip().splitlines() or [f"exit status {j.returncode}"]
+                fault[n] = f"{step.upper()} FAILED: " + ("\n    ".join([l for l in log if "error" in l][:4] or log[-1:]) if step == "build" else log[-1])[:700]
+            elif step == "check" and n == "now": conf["limit"] = max(5, int(5 * (time.time() - begin)))
+    cost = lambda n: statistics.median(r["time"] for r in runs[n]); good = [n for n in codes if n not in fault]
+    command = lambda n: [w if i or "/" not in w else os.path.join(folder[n], w) for i, w in enumerate(shlex.split(conf["run"]))]
+    for _ in range(turns):
+        near = [n for n in good if n not in runs or cost(n) <= 1.06 * min(map(cost, runs)) or n == "now"]
+        if len(near) > 1 or not runs:
+            for n in random.sample(near, len(near)): runs.setdefault(n, []).append(count(command(n), conf["events"]))
+    return runs, fault, cost, command
+
+
+def tune():
+    """Search better values for the parameters of the source, then for the versions that lost. The results go only to the state file."""
+    state = json.loads(TUNE.read_text()); end = time.time() + 150
+    def save(): new = TUNE.with_suffix(".new"); new.write_text(json.dumps(state)); new.replace(TUNE)
+    for s in (state, *state["others"]): climb(s, end, save)
+
+
+def climb(state, end, save):
+    tried = {tuple(t) for t in state["tried"]}; hope = []; won = False
+    width = min(8, max(2, len(os.sched_getaffinity(0)) - 1))
+    while time.time() < end:
+        now = parameters(state["text"]); lists = [[{k: v} for v in neighbours(x) if (k, v) not in tried] for k, x in now.items()]
+        todo = (hope + [l[i] for i in range(4) for l in lists if i < len(l)])[:width]
+        if not todo:
+            if not won: break
+            won = False; tried = set(now.items()); continue  # one more pass: the best value of one parameter depends on the others
+        change = {" ".join(f"{k}={v}" for k, v in c.items()): c for c in todo}
+        codes = {"now": state["text"], **{n: with_values(state["text"], c) for n, c in change.items()}}
+        runs, _, cost, command = trial(codes, "tmp/v/tune", 1); tried |= {i for c in todo for i in c.items()}; hope = []
+        if "now" not in runs: break
+        state["time"] = cost("now"); wins = sorted((n for n in runs if cost(n) < 0.985 * cost("now")), key=cost)
+        if wins:  # one run each, so the best is often luck: it must win a second race
+            again = [[count(command(n), conf["events"])["time"] for n in ("now", wins[0])] for _ in range(3)]
+            if statistics.median(b for _, b in again) > 0.985 * statistics.median(a for a, _ in again): wins = []
+        if wins:
+            won = True; state.update(text=codes[wins[0]], time=cost(wins[0])); tried |= set(now.items())
+            others = {k: v for n in reversed(wins[1:]) for k, v in change[n].items() if k not in change[wins[0]]}
+            if others: hope = [others]
+        state.update(tried=sorted(tried), tested=state["tested"] + len(todo)); save()
+
+
+def stop_search(wait):
+    """End the background search of the last call and give its state."""
+    alive = lambda: os.path.exists(f"/proc/{conf['search']}/cmdline") and b"--tune" in pathlib.Path(f"/proc/{conf['search']}/cmdline").read_bytes()
+    if "search" not in conf: return None
+    while wait > 0 and alive(): time.sleep(0.2); wait -= 0.2
+    if alive(): os.killpg(conf["search"], signal.SIGTERM)
+    while alive(): time.sleep(0.02)
+    return json.loads(TUNE.read_text())
+
+
+def profile(cmd, t):
+    """Where the cycles of the command go: causes, functions, innermost loops."""
+    events = conf["events"]; exe = os.path.realpath(cmd[0]); whole = t["cycles"] + t["kernel"]
+    slots = [float(l.split(";")[0]) for l in run(*pin, "perf", "stat", "-x;", "-e", SLOTS, "--", *cmd).stderr.splitlines() if l[:1].isdigit()] if conf["slots"] else []
+    price = {e: CAUSES[e][0] for e in events}
+    if slots and slots[0] and t.get("branch-misses"): price["branch-misses"] = slots[2] / slots[0] * whole / t["branch-misses"]  # measured: the slots that wrong predictions waste
+    seen = [e for e in events if t[e] * price[e] > 0.04 * whole]
+    record = {"cycles": f"{PMU}/cycles,freq=600/pp", "instructions": f"{PMU}/instructions,freq=150/upp", **{e: f"{PMU}/{e},freq={240 // len(seen)}/u" + "pp" * e.startswith(("branch", "mem_")) for e in seen}}
+    hits = collections.defaultdict(collections.Counter); symbols = collections.Counter()
+    load = [[int(x, 16) for x in l.split()[1:5]] for l in run("readelf", "-lW", exe).stdout.splitlines() if l.split()[:1] == ["LOAD"]]
+    address = lambda off: next((off - s[0] + s[1] for s in load if s[0] <= off < s[0] + s[3]), 0)
+    with tempfile.TemporaryDirectory() as d:  # less than 1000 samples in a second for all events together: a high rate can hang a machine
+        r = run(*pin, "perf", "record", "-q", "-o", d + "/p", *[a for e in record.values() for a in ("-e", e)], "--", "sh", "-c", "; ".join([shlex.join(cmd)] * max(1, round(1.5 / t["wall"]))))
+        for e, ip, sym, dso, off in re.findall(r"^\s*(\S+?):\s+([0-9a-f]+) (.*?) ?\((\S+?)(?:\+0x([0-9a-f]+))?\)$", run("perf", "script", "-i", d + "/p", "-F", "event,ip,sym,dso,dsoff").stdout, re.M):
+            e = next(k for k in record if k in e); hits[e][address(int(off, 16)) if dso == exe and off else sym] += 1
+            if e == "cycles": symbols[re.sub(r"<.*>|[(].*", "", sym.replace("(anonymous namespace)::", ""))[:60] if dso == exe else "the kernel" if ip[:4] == "ffff" else f"{sym} in {os.path.basename(dso)}"] += 1
+    n = sum(symbols.values())
+    if not n: sys.exit("no samples: " + r.stderr[-300:])
+
+    listing = run("objdump", "-d", "-C", "--no-show-raw-insn", exe).stdout; text = {int(a, 16): s.split("#")[0].expandtabs(1).rstrip() for a, s in re.findall(r"^\s*([0-9a-f]+):\t(.*)", listing, re.M)}; at = sorted(text)
+    jumps = {a: int(m[1], 16) for a, s in text.items() for m in [re.match(r"j\w+ +([0-9a-f]+)\b", s)] if m}; targets = set(jumps.values()); loops = {}
+    for a, to in jumps.items():
+        if 0 <= a - to < 8000: loops[to] = max(a, loops.get(to, 0))
+    entry = [int(a, 16) for a in re.findall(r"^([0-9a-f]+) <.*>:$", listing, re.M)]; called = set()
+    for a, b in zip(entry, entry[1:] + [at[-1] + 1]):  # a function without a loop is a loop when the caller repeats it: `ret` goes back to the start
+        end = next((x for x in at[bisect.bisect_left(at, a):bisect.bisect_left(at, b)] if text[x].startswith("ret")), None)
+        if end and not any(a <= x < b for x in loops): called.add((a, end)); text[end] = f"jmp {a:x}"
+    loops |= dict(called)
+    inner = lambda x: min(((b - a, a, b) for a, b in loops.items() if a <= x <= b), default=(0, 0, 0))[1:] if isinstance(x, int) else None
+    owner = collections.defaultdict(list)
+    for x in hits["cycles"]: owner[inner(x)].append(x)
+    weight = lambda xs, *e: sum(hits[k][x] for k in e for x in xs)
+    top = [(l, xs) for l, xs in sorted(owner.items(), key=lambda i: -weight(i[1], "cycles")) if l and weight(xs, "cycles") > 0.05 * n][:5]
+    body = {l: [x for x in at[bisect.bisect_left(at, l[0]):bisect.bisect_right(at, l[1])] if inner(x) == l] for l, _ in top if l[1]}; path = {}  # without the loops inside
+    for l, code in body.items():
+        blocks = [[]]
+        for x in code:
+            if x in targets and blocks[-1]: blocks.append([])
+            blocks[-1].append(x)
+            if x in jumps: blocks.append([])
+        mean = lambda k: weight(k, "cycles", "instructions") / len(k)
+        path[l] = {x for k in blocks if k and mean(k) > 0.3 * mean(code) for x in k}  # the blocks that run in most passes
+    ask = sorted({x for c in hits.values() for x in c if isinstance(x, int)} | {x for code in body.values() for x in code}); place = {}
+    for part in run("addr2line", "-a", "-i", "-e", exe, input="\n".join(map(hex, ask))).stdout.split("0x")[1:]:  # the line in the user's code, not in a header of the compiler
+        a, *lines = part.splitlines(); place[int(a, 16)] = next((re.sub(r" \(disc.*", "", l).rsplit("/", 1)[-1] for l in lines if "/include/" not in l and "?" not in l), "?")
+    def by_line(xs, amount, most=4):
+        c = collections.Counter()
+        for x in xs: c[place.get(x, str(x))] += amount(x)
+        shown = ", ".join(f"{l} {percent(v / (sum(c.values()) or 1))}" for l, v in c.most_common(most) if v > 0.04 * sum(c.values()))
+        lines = sorted(int(l.rsplit(":", 1)[1]) for l in c if l.rsplit(":", 1)[-1].isdigit())
+        return shown or (f"lines {lines[0]} to {lines[-1]}" if lines else "?")
+
+    if conf["work"]:
+        w = count(cmd, conf["work"]); one = w["time"] * conf["clock"] / w["cycles"]; flops = sum(w.get(e, 0) * k for e, k in LANES.items()); vectors = sum(w.get(e, 0) for e in LANES)
+        print(f"Work for one element (one unit of the printed time): {w['cycles'] * one:.3g} cycles, {w['instructions'] * one:.3g} instructions, " + (f"{flops * one:.3g} floating-point operations in vectors of {flops / vectors:.2g} lanes, " if flops > 0.02 * w["instructions"] else "") + ", ".join(f"{w[e] * one:.2g} {name}" for e, name in WORK.items() if e in w))
+    if slots and slots[0]: print("Use of the core: " + ", ".join(f"{percent(v / slots[0])} {k}" for k, v in zip(("useful work", "wrong branch predictions", "waits for instructions", "waits for data or for ports"), slots[1:])))
+    for e in sorted(seen, key=lambda e: -t[e] * price[e]): print(f"  about {percent(min(1, t[e] * price[e] / whole))} of the time: {CAUSES[e][1]}: {by_line(hits[e], lambda x: hits[e][x])}")
+    if t["kernel"] > 0.03 * whole: print(f"  {percent(t['kernel'] / whole)} of the time: the kernel, {t['faults']:.0f} page faults")
+    print("Functions: " + ", ".join(f"{percent(c / n)} {s}" for s, c in symbols.most_common(8) if c > 0.02 * n))
+    limits = {}; full = []; gains = [(min(1, t[e] * price[e] / whole), f"{CAUSES[e][1]} at {by_line(hits[e], lambda x: hits[e][x], 3)}: {CAUSES[e][2]}") for e in seen if CAUSES[e][2]]
+    gains += [(c / n, f"{s}: no set-up work in each call, keep the memory between calls") for s, c in symbols.items() if re.match("the kernel|.*(memset|malloc|free|page)", s)]
+    if conf["arch"] and body:
+        with tempfile.NamedTemporaryFile("w") as f:
+            f.write("".join(f"{x:x} {int(x in path[l])}\n" for l, code in body.items() for x in code)); f.flush()
+            r = run("simdref", "llm", "asm", "-", "--arch", conf["arch"], "--runs", f.name, "-F", "json", input="".join(f"  {x:x}:\t{re.sub(' <.*', '', text[x])}\n" for code in body.values() for x in code))
+        if r.returncode or any("path_least_cycles" not in l for l in json.loads(r.stdout)["loops"]): print("no loop limits, which need simdref 0.0.26 or later: " + r.stderr.strip()[-160:])
+        else: report = json.loads(r.stdout); limits = {int(l["first"], 16): l for l in report["loops"]}; ports = {int(i["address"], 16): "+".join(i.get("ports") or []).replace("1*", "") for i in report["instructions"]}
+    for l, xs in top:
+        c = weight(xs, "cycles")
+        if l not in body: print(f"\n{percent(c / n)} outside of loops: {by_line(xs, lambda x: hits['cycles'][x], 8)}"); continue
+        code = body[l]; share = lambda e: weight(code, e) / (sum(hits[e].values()) or 1); passes = share("instructions") * t["instructions"] / len(path[l]); one = c / n * whole / passes if passes else 0
+        width = collections.Counter(next((w for w in ("zmm", "ymm", "xmm") if "%" + w in text[x]), "other") for x in code); spills = sum("(%rsp)" in text[x] or "(%rbp)" in text[x] for x in path[l]); limit = limits.get(l[0])
+        print(f"\n{percent(c / n)} in the {'function without a loop' if l in called else 'loop'} at {next((place[x] for x in code if place[x] != '?'), '?')}, {len(path[l])} instructions ({', '.join(f'{v} {k}' for k, v in width.items())}{f', {spills} use the stack' if spills > 2 else ''})" + (f": one pass takes {one:.3g} cycles" if one else ""))
+        near = False; waits = [(share(e) * t[e] * price[e] / (c / n * whole), e) for e in seen]
+        if limit and one:
+            least, chain = limit["throughput_least_cycles"], limit["chain_least_cycles"]; near = least > 0.75 * one
+            print(f"     The least possible: {least:.3g} cycles for {limit['throughput_part']}, {chain:.3g} for the longest dependency chain." + (" So only fewer instructions make it faster." if near else " So break the chain: " + ", ".join(text[int(a, 16)].split()[0] for a in [i["address"] if isinstance(i, dict) else i for i in limit["chain"]][:5]) if chain > 0.75 * one else " So the loop waits."))
+            if near:
+                part = limit["throughput_part"]; busy = lambda p: not part[-1].isdigit() or any(q.rstrip("0123456789") == part.rstrip("0123456789") and set(q) <= set(part) for q in re.sub(r"\d\*", "", p).split("+"))
+                kinds = [f"{k} {op}" + f" ({p})" * bool(p) for (op, p), k in collections.Counter((text[x].split()[0], ports.get(x, "")) for x in path[l] if busy(ports.get(x, ""))).most_common(9)]
+                full.append((c / n, f"{by_line(path[l], lambda x: 1, 2)} ({', '.join(kinds[:3])})"))
+            elif chain > 0.75 * one: gains.append((c / n * (1 - least / one), f"dependency chain of the loop at {by_line(path[l], lambda x: 1, 2)}: more accumulators, or independent elements at the same time"))
+            elif (idle := 1 - least / one - sum(w for w, e in waits if CAUSES[e][2])) > 0.1 and (busy := limit["path_least_cycles"] / least * len(path[l])) > 100:
+                print(f"     One pass that runs alone takes at least {limit['path_least_cycles']:.3g} cycles. So about {busy:.0f} instructions must be in work at the same time, and the core holds about 100 that wait.")
+                gains.append((c / n * idle, f"steps of one element that wait for each other in the loop at {by_line(path[l], lambda x: 1, 2)}: do each step for 4 to 8 vectors side by side (step 1 for all, then step 2 for all, with the count as a parameter: the compiler keeps the order of the source), or a shorter path: two half polynomials in place of one long one, no division or root before the other steps"))
+        if not near and (waits := [f"about {percent(min(1, w))} {CAUSES[e][1]}" for w, e in sorted(waits, reverse=True) if w > 0.05]): print("     " + ", ".join(waits))
+        if near: print("     Instructions by line: " + by_line(path[l], lambda x: 1, 10) + f"\n     They fill {part}: " + ", ".join(kinds)); continue
+        for x in sorted(sorted(xs, key=lambda x: -hits["cycles"][x])[:5]): print(f"     {percent(hits['cycles'][x] / c):>4}  {re.sub(' <.*', '', text.get(x, '?'))[:62]:62} {place.get(x, '?')}")
+    if full: gains.append((sum(g for g, _ in full) / 3, f"{percent(sum(g for g, _ in full))} of the time is in loops that run as fast as the core can, at {'; '.join(w for _, w in full[:3])}: less work for each element: count which part of the computed values the result uses and filter earlier, or a shorter formula, a cheaper replacement for the most frequent instruction, shared work, smaller types"))
+    conf["next"] = [f"  {k}. up to {percent(g)}: {what}" for k, (g, what) in enumerate(sorted(gains, reverse=True)[:4], 1) if g > 0.02]; print("\nNext versions, the largest possible gain first:", *conf["next"], sep="\n")
+
+
+p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("versions", nargs="*", metavar="VERSION")
+for name, text in {"src": "the source file", "build": "build command", "check": "command that fails for a wrong result; {seed} becomes a new number in each call", "run": "command that measures", "arch": "core name for simdref, such as ICX or ZEN4", "pin": "command in front of each measured run", "minutes": "time for the work, counted from the first call; later calls cannot change it"}.items(): p.add_argument("--" + name, help=text)
+p.add_argument("--last", action="store_true", help="wait for the background search, then check the source with 8 seeds"); p.add_argument("--tune", action="store_true", help=argparse.SUPPRESS)
+o = vars(p.parse_args()); names = o.pop("versions"); last = o.pop("last"); tuning = o.pop("tune"); os.makedirs("tmp/kept", exist_ok=True); begin = time.time()
+stored = json.loads(STORE.read_text()) if STORE.exists() else {}
+conf = {"build": "make -s", "pin": f"taskset -c {last_cpu()}", "arch": "", "start": begin, "times": [], **stored, **{k: v for k, v in o.items() if v is not None}, **{k: stored[k] for k in ("minutes",) if k in stored}}
+if missing := [k for k in ("src", "check", "run") if k not in conf]: p.error("the first call needs --" + ", --".join(missing))
+if conf["arch"] and not shutil.which("simdref"): p.error("--arch needs simdref 0.0.26 or later: pipx install simdref")
+src = pathlib.Path(conf["src"]); pin = shlex.split(conf["pin"])
+if tuning: sys.exit(tune())
+left = lambda: float(conf["minutes"]) - (time.time() - conf["start"]) / 60 if "minutes" in conf else None
+if last and left() and left() > 2:
+    sys.exit(f"Not yet: {left():.1f} minutes are left. The time after each call was {', '.join(f'{t:.4g}' for t in conf['times'])}. {src} is safe, so use the time: write the next version. If the small changes gave nothing, write a design with another algorithm or data layout. --last works in the last 2 minutes. The last page gave this list:\n" + "\n".join(conf.get("next", [])))
+
+state = stop_search(60 if last else 0); codes = {"now": src.read_text(), **{n: pathlib.Path(f"tmp/{n}{src.suffix}").read_text() for n in names}}
+if state and state["from"] == codes["now"]:
+    old, new = parameters(state["from"]), parameters(state["text"]); changed = {k: v for k, v in new.items() if old[k] != v}
+    print(f"Background search: {state['tested'] or 'no new'} settings of {src} tested, " + (", ".join(f"{k} {old[k]} -> {v}" for k, v in changed.items()) + ". The source and the new versions have these values now." if changed else "no better one."))
+    codes = {n: with_values(c, {k: v for k, v in changed.items() if parameters(c).get(k) == old[k]}) for n, c in codes.items()}; src.write_text(codes["now"])
+    for s in state["others"]:  # a new design often loses only because its values are not tuned yet
+        if s["tested"]: print(f"  {s['name']}, which lost before: {s['tested']} settings tested, {s['time']:.4g} with the best one")
+        if s["text"] != s["from"] and s["time"] < 1.05 * conf["times"][-1]: codes[s["name"] + "+"] = s["from"] = s["text"]
+else: state = None
+if "events" not in conf:
+    works = lambda e: not (r := run(*pin, "perf", "stat", "-x;", "-e", e, "true")).returncode and "<not" not in r.stderr
+    conf["events"] = [*{CAUSES[e][1]: e for e in CAUSES if works(f"{PMU}/{e}/u")}.values()]; conf["slots"] = works(SLOTS); conf["work"] = [e for e in (*WORK, *LANES) if works(f"{PMU}/{e}/u")]
+    pathlib.Path(f"tmp/kept/0{src.suffix}").write_text(codes["now"])
+    if start("build", ".", "tmp/now.log").wait(): sys.exit("The current source does not build:\n" + open("tmp/now.log").read()[:1500])
+runs, fault, cost, command = trial(codes, "tmp/v")
+if not runs: sys.exit("No version is correct, not even the current source. tmp/kept has the earlier ones.\n" + "\n".join(f"{n}: {f}" for n, f in fault.items()))
+best = min(runs, key=cost); wrong = {}
+for n, f in fault.items():  # when no new version is correct, the page shows the fastest wrong one: its fault is often in a rare case
+    if len(runs) < 2 and n != "now" and f.startswith("CHECK"):
+        try: wrong[n] = count(command(n), conf["events"])
+        except SystemExit: pass
+if "now" in runs and cost(best) > 0.99 * cost("now"): best = "now"
+now = cost("now") if "now" in runs else None; first = conf.setdefault("first", now or cost(best))
+print(f"{'version':16}{'time':>10}{'against first':>15}{'against now':>13}")
+for n in sorted(runs, key=cost): print(f"{n:16}{cost(n):10.4g}{first / cost(n):14.3g}x" + (f"{now / cost(n):12.3f}x" if now else "") + (f"  <- kept, now in {src}" if n == best != "now" else ""))
+for n, f in fault.items(): print(f"{n:16}" + (f"{wrong[n]['time']:10.4g}, but " if n in wrong else "") + f + ("\nThe current source fails the check. tmp/kept has the earlier versions." if n == "now" else ""))
+conf["times"].append(cost(best)); src.write_text(codes[best]); pathlib.Path(f"tmp/kept/{len(conf['times'])}{src.suffix}").write_text(codes[best])
+print("Best time after each call: " + ", ".join(f"{t:.4g}" for t in conf["times"][-8:]))
+if len(conf["times"]) > 2 and conf["times"][-1] > 0.98 * conf["times"][-3]: print(f"The last two calls gave less than 2 %. Stop the small changes. Compare the work for one element below with the least that the contract needs, as section 3 of SKILL.md tells.")
+if last:
+    checks = [start("check", pathlib.Path("tmp/v", folder_name(best)), f"tmp/last{i}.log") for i in range(8)]; failed = [i for i, c in enumerate(checks) if c.wait()]
+    print(f"Finished: {cost(best):.4g}, {first / cost(best):.3g} times faster than the first version, after {len(conf['times'])} calls. The check passed with 8 new seeds." if not failed else "THE CHECK FAILED: " + open(f"tmp/last{failed[0]}.log").read()[-500:])
+else:
+    shown = best if best != "now" or len(runs) == 1 or len(conf["times"]) == 1 else min(set(runs) - {"now"}, key=cost)  # a page that the reader does not know
+    if wrong: shown = min(wrong, key=lambda n: wrong[n]["time"])
+    print(f"\nWhere the time of {shown} goes{' (not kept)' if shown != best else ''}:"); sys.stdout.flush(); profile(command(shown), wrong[shown] if wrong else runs[shown][0])
+    if parameters(codes[best]):
+        fresh = lambda n: {"name": n, "from": codes[n], "text": codes[n], "time": cost(n), "tested": 0, "tried": []}
+        others = [fresh(n) for n in runs if n not in (best, "now") and n[-1] != "+" and parameters(codes[n])] + [{**s, "tested": 0} for s in (state or {"others": []})["others"] if s["name"] + "+" != best]
+        same = lambda s: difflib.SequenceMatcher(None, s["text"].split("\n"), codes[best].split("\n")).ratio()  # the most different design comes first
+        TUNE.write_text(json.dumps({**fresh(best), "tried": state["tried"] if state and best == "now" else [], "others": sorted((s for s in others if s["time"] < 1.5 * cost(best)), key=same)[:6]}))
+        STORE.write_text(json.dumps(conf)); conf["search"] = subprocess.Popen([sys.executable, __file__, "--tune"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open("tmp/tune.log", "w")).pid
+        print("\nThe background search now tests other values of " + ", ".join(parameters(codes[best])) + ".")
+    else: conf.pop("search", None); print("\nNo parameters in the source. Write the block size, unroll factor and thresholds as `#ifndef B`, `#define B 8`, `#endif`: a background search then finds the best values while you think.")
+print(f"This call took {time.time() - begin:.0f} s. " + (f"{left():.1f} minutes are left." if left() else f"{(time.time() - conf['start']) / 60:.1f} minutes since the first call."))
+STORE.write_text(json.dumps(conf))

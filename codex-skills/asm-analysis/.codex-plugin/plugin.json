@@ -1,7 +1,7 @@
 {
   "name": "asm-analysis",
-  "version": "0.0.5",
-  "description": "Compile -> annotate -> llm-batch pipeline for analysing and optimising assembly. Wraps simdref's annotate and llm subcommands around gcc/objdump/llvm-mca; detects hot loops via CFG back-edges; proposes intrinsic-level replacements with cited latency/CPI.",
+  "version": "0.0.6",
+  "description": "Makes compiled C and C++ code faster. One command builds, checks and compares versions, tunes their parameters, and shows what the hot loops wait for, with the least cycles from simdref. Tested on Intel Ice Lake. Also explains assembly listings with cited latency and CPI.",
   "author": {
     "name": "Marco Barbone",
     "email": "mbarbone@flatironinstitute.org"
@@ -22,7 +22,7 @@
   "interface": {
     "displayName": "simdref asm-analysis",
     "shortDescription": "Analyse generated assembly and SIMD costs",
-    "longDescription": "Drives the compile -> objdump -> simdref annotate -> LLM-batch pipeline. Cites latency/CPI from uops.info and proposes intrinsic-level rewrites.",
+    "longDescription": "Makes compiled C and C++ code faster. One command builds, checks and compares versions, tunes their parameters, and shows what the hot loops wait for, with the least cycles from simdref. Tested on Intel Ice Lake. Also explains assembly listings with cited latency and CPI.",
     "developerName": "Marco Barbone",
     "category": "Coding",
     "capabilities": [
